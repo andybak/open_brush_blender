@@ -16,7 +16,6 @@ from . import png_loader
 from .openbrush.render import (
     Renderer as _BaseRenderer,
     build_interleaved_vertices,
-    read_back,
     resolve_material,
     shaders as _shaders,
 )
@@ -29,49 +28,111 @@ _lock = threading.Lock()
 _cached_renderer: Optional["BlenderRenderer"] = None
 
 
+_VERTEX_BYTES = 26 * 4  # build_interleaved_vertices: 26 float32 per vertex
+_MAX_GROUP_BYTES = 128 << 20  # cap on one merged vertex buffer
+_MATERIAL_CACHE_MAX = 1024
+
+
+class _Material:
+    """A resolved material with its uniform bytes, passes and texture bind group."""
+
+    __slots__ = ("resolved", "uniform_bytes", "passes", "tex_bg", "key")
+
+    def __init__(self, resolved, tex_bg):
+        self.resolved = resolved
+        self.uniform_bytes = resolved.uniform_bytes()
+        self.passes = tuple(_shaders.passes_for_shader(resolved.shader_body))
+        self.tex_bg = tex_bg
+        textures = tuple(
+            str(resolved.texture_paths.get(prop)) for prop, _binding in _shaders.TEXTURE_SLOTS
+        )
+        self.key = (resolved.shader_body, resolved.blend_mode, self.uniform_bytes, textures)
+
+
+class _DrawGroup:
+    """Items merged into one vertex/index buffer and drawn with one call per pass."""
+
+    def __init__(self, key, material, model, model_key, depth_only):
+        self.key = key
+        self.material = material
+        self.model = model
+        self.model_key = model_key
+        self.depth_only = depth_only
+        self.members = []
+        self.vertex_bytes = 0
+        self.num_indices = 0
+
+    def add(self, mesh, triangles, color_override, vbytes):
+        self.members.append((mesh, triangles, color_override))
+        self.vertex_bytes += vbytes
+        self.num_indices += int(triangles.size)
+
+    @property
+    def refs(self):
+        return tuple((m, c) for m, _t, c in self.members)
+
+    @property
+    def signature(self):
+        sig = self.__dict__.get("_sig")
+        if sig is None:
+            sig = self._sig = (
+                self.key,
+                self.depth_only,
+                tuple((id(m), id(c)) for m, _t, c in self.members),
+            )
+        return sig
+
+    def build(self):
+        verts = []
+        indices = []
+        offset = 0
+        for mesh, triangles, color_override in self.members:
+            verts.append(build_interleaved_vertices(mesh, color_override))
+            indices.append(triangles.reshape(-1).astype(np.uint32) + np.uint32(offset))
+            offset += int(mesh.num_verts)
+        return np.concatenate(verts, axis=0), np.concatenate(indices)
+
+
 def has_wgpu() -> bool:
     """Return True if the ``wgpu`` Python package is importable."""
     return importlib.util.find_spec("wgpu") is not None
 
 
-def read_back_depth(device, texture, width: int, height: int) -> np.ndarray:
-    """Copy a Depth32Float texture to a (height, width) float32 numpy array."""
-    import wgpu
+def _padded_bytes_per_row(width: int) -> int:
+    """Bytes per row of a 4-byte-per-texel copy, padded to WebGPU's 256-byte alignment."""
+    return ((int(width) * 4 + 255) // 256) * 256
 
-    unpadded_bpr = width * 4
-    padded_bpr = ((unpadded_bpr + 255) // 256) * 256
-    size = padded_bpr * height
-    staging = device.create_buffer(
-        size=size,
-        usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ,
-        label="openbrush_blender.depth_readback",
-    )
-    encoder = device.create_command_encoder()
-    encoder.copy_texture_to_buffer(
-        {
-            "texture": texture,
-            "mip_level": 0,
-            "origin": (0, 0, 0),
-            "aspect": "depth-only",
-        },
-        {
-            "buffer": staging,
-            "offset": 0,
-            "bytes_per_row": padded_bpr,
-            "rows_per_image": height,
-        },
-        (width, height, 1),
-    )
-    device.queue.submit([encoder.finish()])
-    staging.map_sync(wgpu.MapMode.READ)
-    raw = staging.read_mapped()
-    arr = np.frombuffer(raw, dtype=np.float32, count=size // 4).reshape(height, padded_bpr // 4)
-    out = arr[:, :width].copy()
-    staging.unmap()
-    try:
-        staging.destroy()
-    except Exception:
-        pass
+
+def _srgb_luts() -> Tuple[np.ndarray, np.ndarray]:
+    """Lookup tables from 8-bit sRGB to scene-linear float32.
+
+    ``opaque[c]`` decodes a channel. ``premult[a * 256 + c]`` takes a channel
+    ``c`` premultiplied by alpha ``a`` (both 0..255), un-premultiplies it,
+    decodes it, and premultiplies again in linear space.
+    """
+    c = np.arange(256, dtype=np.float64) / 255.0
+    opaque = srgb_to_linear_array(c)
+    a = c[:, None]
+    straight = np.where(a > 1e-5, c[None, :] / np.where(a > 1e-5, a, 1.0), 0.0)
+    premult = (srgb_to_linear_array(straight) * a).astype(np.float32).ravel()
+    return opaque, premult
+
+
+_SRGB_OPAQUE_LUT, _SRGB_PREMULT_LUT = _srgb_luts()
+
+
+def srgb8_to_linear_premultiplied(rgba_u8: np.ndarray, transparent: bool) -> np.ndarray:
+    """(H, W, 4) uint8 sRGB (premultiplied when transparent) -> float32 scene-linear premultiplied RGBA."""
+    out = np.empty(rgba_u8.shape, dtype=np.float32)
+    rgb = rgba_u8[..., :3]
+    if transparent:
+        alpha = rgba_u8[..., 3]
+        idx = alpha[..., None].astype(np.intp) * 256 + rgb
+        out[..., :3] = _SRGB_PREMULT_LUT[idx]
+        out[..., 3] = alpha * np.float32(1.0 / 255.0)
+    else:
+        out[..., :3] = _SRGB_OPAQUE_LUT[rgb]
+        out[..., 3] = 1.0
     return out
 
 
@@ -83,6 +144,66 @@ class BlenderRenderer(_BaseRenderer):
         self._recreate_targets(width, height)
         self._depth_only_pipeline = None
         self._transparent_pipelines = {}
+
+    def _staging_buffer(self, name: str, size: int):
+        """Readback buffer kept across frames, recreated only when ``size`` changes."""
+        staging = self.__dict__.setdefault("_staging", {})
+        entry = staging.get(name)
+        if entry is not None and entry[0] == size:
+            return entry[1]
+        if entry is not None:
+            try:
+                entry[1].destroy()
+            except Exception:
+                pass
+        wgpu = self._wgpu
+        buf = self.device.create_buffer(
+            size=size,
+            usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ,
+            label=f"openbrush_blender.readback.{name}",
+        )
+        staging[name] = (size, buf)
+        return buf
+
+    def _destroy_staging(self) -> None:
+        for _size, buf in self.__dict__.get("_staging", {}).values():
+            try:
+                buf.destroy()
+            except Exception:
+                pass
+        self.__dict__["_staging"] = {}
+
+    def _encode_readback(self, encoder, want_depth: bool):
+        """Record color (and depth) copies into staging buffers on ``encoder``."""
+        bpr = _padded_bytes_per_row(self.width)
+        size = bpr * self.height
+        targets = [("color", self._color_texture, "all")]
+        if want_depth:
+            targets.append(("depth", self._depth_texture, "depth-only"))
+        out = []
+        for name, texture, aspect in targets:
+            buf = self._staging_buffer(name, size)
+            encoder.copy_texture_to_buffer(
+                {"texture": texture, "mip_level": 0, "origin": (0, 0, 0), "aspect": aspect},
+                {"buffer": buf, "offset": 0, "bytes_per_row": bpr, "rows_per_image": self.height},
+                (self.width, self.height, 1),
+            )
+            out.append(buf)
+        return out
+
+    def _map_readback(self, buf, dtype) -> np.ndarray:
+        """Map a staging buffer and return its rows without padding, as (H, W*4/itemsize)."""
+        wgpu = self._wgpu
+        bpr = _padded_bytes_per_row(self.width)
+        itemsize = np.dtype(dtype).itemsize
+        buf.map_sync(wgpu.MapMode.READ)
+        try:
+            raw = buf.read_mapped()
+            arr = np.frombuffer(raw, dtype=dtype, count=bpr * self.height // itemsize)
+            arr = arr.reshape(self.height, bpr // itemsize)[:, : self.width * 4 // itemsize]
+            return np.array(arr, copy=True)
+        finally:
+            buf.unmap()
 
     def _recreate_targets(self, width: int, height: int) -> None:
         wgpu = self._wgpu
@@ -235,6 +356,119 @@ class BlenderRenderer(_BaseRenderer):
             return pipe
         return self._get_pipeline(shader_body, blend_mode, cull_mode, vertex_entry, fragment_entry)
 
+    # Draw batching ---------------------------------------------------------
+
+    def _material_for(self, item, depth_only: bool) -> "_Material":
+        """Resolve an item's material once and reuse it across items and frames.
+
+        ``resolve_material`` re-reads the brush catalogue JSON on every call
+        (~3 ms), so results are cached by the identity of the inputs. The cache
+        keeps references to those inputs so their ids cannot be reused.
+        """
+        cache = self.__dict__.setdefault("_material_cache", {})
+        if depth_only:
+            refs = (None, "Unlit", None, "opaque")
+        else:
+            refs = (item.material, item.shader, item.descriptor, item.blend_mode)
+        key = tuple(id(r) if i in (0, 2) else r for i, r in enumerate(refs))
+        entry = cache.get(key)
+        if entry is not None and entry[0][0] is refs[0] and entry[0][2] is refs[2]:
+            return entry[1]
+        if len(cache) >= _MATERIAL_CACHE_MAX:
+            cache.clear()
+        resolved = resolve_material(refs[0], shader=refs[1], descriptor=refs[2], blend_mode=refs[3])
+        mat = _Material(resolved, self._get_texture_bind_group(resolved))
+        cache[key] = (refs, mat)
+        return mat
+
+    def _group_items(self, items, *, depth_only: bool) -> list:
+        """Merge items into as few draws as draw order allows.
+
+        Opaque items with the same material and transform are merged wherever
+        they appear: the depth test makes their order irrelevant. Blended items
+        merge only with the run of identical neighbours before them, so
+        compositing order is unchanged. Opaque draws come first, then blended
+        draws in input order, as before.
+        """
+        cap = self._max_group_bytes()
+        opaque, blended = [], []
+        open_opaque = {}
+        for order, item in enumerate(items):
+            mesh = item.mesh
+            if mesh is None or int(getattr(mesh, "num_verts", 0)) == 0:
+                continue
+            triangles = np.asarray(mesh.triangles)
+            if triangles.size == 0 or triangles.ndim != 2 or triangles.shape[0] == 0:
+                continue
+            mat = self._material_for(item, depth_only)
+            model = _transform_to_matrix4(item.transform)
+            model_key = np.asarray(model, dtype=np.float64).tobytes()
+            key = (mat.key, model_key)
+            vbytes = int(mesh.num_verts) * _VERTEX_BYTES
+            color_override = None if depth_only else item.color_override
+            is_opaque = depth_only or mat.resolved.blend_mode == "opaque"
+            if is_opaque:
+                group = open_opaque.get(key)
+            else:
+                group = blended[-1] if blended and blended[-1].key == key else None
+            if group is None or (group.vertex_bytes + vbytes > cap and group.members):
+                group = _DrawGroup(key, mat, model, model_key, depth_only)
+                (opaque if is_opaque else blended).append(group)
+                if is_opaque:
+                    open_opaque[key] = group
+            group.add(mesh, triangles, color_override, vbytes)
+        return opaque + blended
+
+    def _max_group_bytes(self) -> int:
+        limit = int(self.device.limits.get("max-buffer-size", 256 << 20))
+        return max(_VERTEX_BYTES, min(limit, _MAX_GROUP_BYTES))
+
+    def _assign_slots(self, groups) -> list:
+        """Give each group a draw slot, reusing slots that already hold its geometry.
+
+        A slot remembers the meshes it was last filled from. A group with the
+        same meshes (the cached surfaces of an orbiting viewport, or an
+        unchanged frame) gets that slot back and skips building and uploading
+        its vertices.
+        """
+        while len(self._draw_slots) < len(groups):
+            self._draw_slots.append(None)
+        by_sig = {}
+        for index, slot in enumerate(self._draw_slots):
+            if slot is not None and slot.get("sig") is not None:
+                by_sig.setdefault(slot["sig"], index)
+        claimed = [None] * len(groups)
+        taken = set()
+        for gi, group in enumerate(groups):
+            index = by_sig.get(group.signature)
+            if index is not None and index not in taken:
+                claimed[gi] = index
+                taken.add(index)
+        free = (i for i in range(len(self._draw_slots)) if i not in taken)
+        out = []
+        for gi, group in enumerate(groups):
+            index = claimed[gi]
+            if index is not None:
+                out.append(self._draw_slots[index])
+                continue
+            index = next(free)
+            taken.add(index)
+            verts, indices = group.build()
+            vb_bytes = np.ascontiguousarray(verts, dtype="<f4").tobytes()
+            idx_bytes = np.ascontiguousarray(indices, dtype="<u4").tobytes()
+            slot = self._get_draw_slot(index, len(vb_bytes), len(idx_bytes))
+            self.device.queue.write_buffer(slot["vertex_buffer"], 0, vb_bytes)
+            self.device.queue.write_buffer(slot["index_buffer"], 0, idx_bytes)
+            slot["sig"] = group.signature
+            slot["refs"] = group.refs
+            out.append(slot)
+        # Slots unused this frame drop their meshes so they can be freed.
+        for index, slot in enumerate(self._draw_slots):
+            if slot is not None and index not in taken:
+                slot["sig"] = None
+                slot["refs"] = None
+        return out
+
     def render_scene(
         self,
         draw_items,
@@ -250,83 +484,46 @@ class BlenderRenderer(_BaseRenderer):
         if len(bg) == 3:
             bg = bg + (1.0,)
 
-        # Prepare depth-only occluder items
+        frame_cache = {}
+
+        def frame_bytes(model_key, model):
+            data = frame_cache.get(model_key)
+            if data is None:
+                data = frame_cache[model_key] = _pack_frame_bytes(
+                    view_proj, model, (self.width, self.height), float(time)
+                )
+            return data
+
+        depth_groups = self._group_items(depth_only_items, depth_only=True)
+        color_groups = self._group_items(draw_items, depth_only=False)
+        slots = self._assign_slots(depth_groups + color_groups)
+
         depth_resources = []
-        slot_index = 0
-        for item in depth_only_items:
-            mesh = item.mesh
-            if mesh is None or int(getattr(mesh, "num_verts", 0)) == 0:
-                continue
-            triangles = np.asarray(mesh.triangles, dtype=np.int32)
-            if triangles.size == 0 or triangles.ndim != 2 or triangles.shape[0] == 0:
-                continue
-            resolved = resolve_material(shader="Unlit", blend_mode="opaque")
-            model = _transform_to_matrix4(item.transform)
-            verts = build_interleaved_vertices(mesh, item.color_override)
-            indices = triangles.reshape(-1).astype(np.uint32, copy=False)
-            vb_bytes = np.ascontiguousarray(verts, dtype="<f4").tobytes()
-            idx_bytes = np.ascontiguousarray(indices, dtype="<u4").tobytes()
-            slot = self._get_draw_slot(slot_index, len(vb_bytes), len(idx_bytes))
-            slot_index += 1
-            frame_data = _pack_frame_bytes(view_proj, model, (self.width, self.height), float(time))
-            self.device.queue.write_buffer(slot["frame_buf"], 0, frame_data)
-            self.device.queue.write_buffer(slot["mat_buf"], 0, resolved.uniform_bytes())
-            self.device.queue.write_buffer(slot["vertex_buffer"], 0, vb_bytes)
-            self.device.queue.write_buffer(slot["index_buffer"], 0, idx_bytes)
-            tex_bg = self._get_texture_bind_group(resolved)
-            depth_resources.append((self._get_depth_only_pipeline(), slot, tex_bg, int(indices.shape[0])))
-
-        # Prepare color draw items (opaque first, then blended in input order)
-        prepared = []
-        for order, item in enumerate(draw_items):
-            mesh = item.mesh
-            if mesh is None or int(getattr(mesh, "num_verts", 0)) == 0:
-                continue
-            triangles = np.asarray(mesh.triangles, dtype=np.int32)
-            if triangles.size == 0 or triangles.ndim != 2 or triangles.shape[0] == 0:
-                continue
-            resolved = resolve_material(
-                item.material,
-                shader=item.shader,
-                descriptor=item.descriptor,
-                blend_mode=item.blend_mode,
-            )
-            model = _transform_to_matrix4(item.transform)
-            verts = build_interleaved_vertices(mesh, item.color_override)
-            indices = triangles.reshape(-1).astype(np.uint32, copy=False)
-            prepared.append((order, resolved, model, verts, indices))
-
-        prepared.sort(key=lambda row: (0 if row[1].blend_mode == "opaque" else 1, row[0]))
-
         color_resources = []
-        for _order, resolved, model, verts, indices in prepared:
+        for group, slot in zip(depth_groups + color_groups, slots):
+            mat = group.material
+            self.device.queue.write_buffer(slot["frame_buf"], 0, frame_bytes(group.model_key, group.model))
+            self.device.queue.write_buffer(slot["mat_buf"], 0, mat.uniform_bytes)
+            if group.depth_only:
+                depth_resources.append((self._get_depth_only_pipeline(), slot, mat.tex_bg, group.num_indices))
+                continue
             pass_pipelines = [
                 self._get_pipeline_ex(
-                    resolved.shader_body,
-                    sp.blend_mode or resolved.blend_mode,
+                    mat.resolved.shader_body,
+                    sp.blend_mode or mat.resolved.blend_mode,
                     sp.cull_mode or "none",
                     sp.vertex_entry,
                     sp.fragment_entry,
                     transparent=transparent,
                 )
-                for sp in _shaders.passes_for_shader(resolved.shader_body)
+                for sp in mat.passes
             ]
-            vb_bytes = np.ascontiguousarray(verts, dtype="<f4").tobytes()
-            idx_bytes = np.ascontiguousarray(indices, dtype="<u4").tobytes()
-            slot = self._get_draw_slot(slot_index, len(vb_bytes), len(idx_bytes))
-            slot_index += 1
-            frame_data = _pack_frame_bytes(view_proj, model, (self.width, self.height), float(time))
-            self.device.queue.write_buffer(slot["frame_buf"], 0, frame_data)
-            self.device.queue.write_buffer(slot["mat_buf"], 0, resolved.uniform_bytes())
-            self.device.queue.write_buffer(slot["vertex_buffer"], 0, vb_bytes)
-            self.device.queue.write_buffer(slot["index_buffer"], 0, idx_bytes)
-            tex_bg = self._get_texture_bind_group(resolved)
-            color_resources.append((pass_pipelines, slot, tex_bg, int(indices.shape[0])))
+            color_resources.append((pass_pipelines, slot, mat.tex_bg, group.num_indices))
 
         pending_warmup = bool(self._warmup_pending)
         self._warmup_pending.clear()
 
-        def _encode_and_submit(do_read_depth: bool):
+        def _encode_and_submit(do_read_depth: bool, do_read_back: bool = True):
             encoder = self.device.create_command_encoder()
             color_attachment = {
                 "view": self._color_view,
@@ -363,17 +560,24 @@ class BlenderRenderer(_BaseRenderer):
                     render_pass.set_pipeline(pipeline)
                     render_pass.draw_indexed(nidx, 1, 0, 0, 0)
             render_pass.end()
+            if not do_read_back:
+                self.device.queue.submit([encoder.finish()])
+                self.device.queue.on_submitted_work_done_sync()
+                return None, None
+            # Copies go in the same submit as the draw; mapping waits for it.
+            buffers = self._encode_readback(encoder, do_read_depth)
             self.device.queue.submit([encoder.finish()])
-            self.device.queue.on_submitted_work_done_sync()
-            rgba = read_back(self.device, self._color_texture, self.width, self.height)
-            depth = read_back_depth(self.device, self._depth_texture, self.width, self.height) if do_read_depth else None
+            rgba = self._map_readback(buffers[0], np.uint8).reshape(self.height, self.width, 4)
+            depth = self._map_readback(buffers[1], np.float32) if do_read_depth else None
             return rgba, depth
 
         if pending_warmup:
-            _encode_and_submit(False)
+            _encode_and_submit(False, do_read_back=False)
         return _encode_and_submit(want_depth)
 
     def close(self) -> None:
+        self._destroy_staging()
+        self.__dict__.pop("_material_cache", None)
         for attr in ("_color_texture", "_depth_texture", "_white_tex", "_neutral_normal_tex", "_frame_buffer"):
             obj = getattr(self, attr, None)
             if obj is not None:
@@ -496,18 +700,7 @@ def render_frame(
     progress(0.95, "Finishing")
 
     # Convert top-to-bottom uint8 sRGB -> bottom-to-top float32 scene-linear premultiplied RGBA
-    rgba_f = rgba_u8[::-1].astype(np.float32) * (1.0 / 255.0)
-    linear = np.empty_like(rgba_f, dtype=np.float32)
-    if st.transparent:
-        a = np.clip(rgba_f[..., 3], 0.0, 1.0)
-        safe_a = np.where(a > 1e-5, a, 1.0)[..., None]
-        straight_srgb = np.where(a[..., None] > 1e-5, rgba_f[..., :3] / safe_a, 0.0)
-        linear_rgb = srgb_to_linear_array(straight_srgb)
-        linear[..., :3] = linear_rgb * a[..., None]
-        linear[..., 3] = a
-    else:
-        linear[..., :3] = srgb_to_linear_array(rgba_f[..., :3])
-        linear[..., 3] = 1.0
+    linear = srgb8_to_linear_premultiplied(rgba_u8[::-1], bool(st.transparent))
 
     if ss > 1:
         linear = linear.reshape(height, ss, width, ss, 4).mean(axis=(1, 3)).astype(np.float32)

@@ -782,8 +782,58 @@ def _capture_gp_object(ob, M, depsgraph, view_layer: str):
 # Scene Capture
 # ======================================================================================
 
-def capture_scene(depsgraph, st, test_break=None, use_gpencil: bool | None = None):
-    """Capture meshes, curves, and Grease Pencil objects as plain NumPy snapshots."""
+# ID types whose edits can change captured records without tagging the objects
+# that use them, so they force a full recapture of the viewport cache.
+_FULL_RECAPTURE_TYPES = ('Material', 'NodeTree', 'Library')
+
+
+def collect_updates(depsgraph, dirty):
+    """Fold ``depsgraph.updates`` into a viewport dirty set.
+
+    Returns the updated set of dirty ID names, or ``None`` when everything must
+    be captured again. ``dirty=None`` stays ``None``.
+    """
+    if dirty is None:
+        return None
+    for update in depsgraph.updates:
+        id_ = update.id
+        if any(isinstance(id_, getattr(bpy.types, t)) for t in _FULL_RECAPTURE_TYPES):
+            return None
+        if isinstance(id_, bpy.types.Scene):
+            continue  # selection, settings: handled by the cache key
+        dirty.add(getattr(id_, "original", id_).name_full)
+    return dirty
+
+
+def _instance_key(inst, ob):
+    name = ob.original.name_full
+    if inst.is_instance and inst.parent is not None:
+        return (name, inst.parent.original.name_full, tuple(inst.persistent_id))
+    return name
+
+
+def _instance_deps(inst, ob):
+    deps = {ob.original.name_full}
+    data = getattr(ob, "data", None)
+    if data is not None:
+        deps.add(getattr(data, "original", data).name_full)
+    if inst.is_instance and inst.parent is not None:
+        deps.add(inst.parent.original.name_full)
+    if ob.type in GP_TYPES:
+        for layer in getattr(ob.data, "layers", ()):
+            parent = getattr(layer, "parent", None)
+            if parent is not None:
+                deps.add(parent.original.name_full)
+    return deps
+
+
+def capture_scene(depsgraph, st, test_break=None, use_gpencil: bool | None = None, cache=None, dirty=None):
+    """Capture meshes, curves, and Grease Pencil objects as plain NumPy snapshots.
+
+    With ``cache`` (a dict owned by the caller), records of instances whose IDs
+    are not in ``dirty`` are reused instead of captured again; ``dirty=None``
+    captures everything. The cache is replaced only when the pass completes.
+    """
     if use_gpencil is None:
         use_gpencil = gpencil_enabled(depsgraph, st)
     use_curves = bool(st.use_curves)
@@ -793,30 +843,60 @@ def capture_scene(depsgraph, st, test_break=None, use_gpencil: bool | None = Non
     curves = []
     gpencil = []
     mat_cache = {}
+    new_cache = {} if cache is not None else None
+    completed = True
 
     for inst in depsgraph.object_instances:
         if test_break is not None and test_break():
+            completed = False
             break
         if not inst.show_self:
             continue
         ob = inst.object
         if not getattr(ob, "visible_camera", True):
             continue
-        M = np.array(inst.matrix_world, dtype=np.float64)
         otype = ob.type
         if otype in GEOM_TYPES:
-            rec = _capture_mesh(ob, M, mat_cache)
-            if rec is not None:
-                meshes.append(rec)
-        elif use_curves and otype == 'CURVE':
-            curves.extend(_capture_curve_object(ob, M, mat_cache))
-        elif use_curves and otype == 'CURVES':
-            curves.extend(_capture_curves_v3(ob, M, mat_cache))
+            kind = "mesh"
+        elif use_curves and otype in ('CURVE', 'CURVES'):
+            kind = "curve"
         elif use_gpencil and otype in GP_TYPES:
-            rec = _capture_gp_object(ob, M, depsgraph, view_layer)
-            if rec is not None:
-                gpencil.append(rec)
+            kind = "gp"
+        else:
+            continue
 
+        key = deps = None
+        if new_cache is not None:
+            key = _instance_key(inst, ob)
+            deps = _instance_deps(inst, ob)
+            entry = cache.get(key)
+            if entry is not None and dirty is not None and entry[0] == kind and not (entry[1] & dirty):
+                records = entry[2]
+                new_cache[key] = entry
+                (meshes if kind == "mesh" else curves if kind == "curve" else gpencil).extend(records)
+                continue
+
+        M = np.array(inst.matrix_world, dtype=np.float64)
+        if kind == "mesh":
+            rec = _capture_mesh(ob, M, mat_cache)
+            records = [rec] if rec is not None else []
+            meshes.extend(records)
+        elif kind == "curve":
+            if otype == 'CURVE':
+                records = _capture_curve_object(ob, M, mat_cache)
+            else:
+                records = _capture_curves_v3(ob, M, mat_cache)
+            curves.extend(records)
+        else:
+            rec = _capture_gp_object(ob, M, depsgraph, view_layer)
+            records = [rec] if rec is not None else []
+            gpencil.extend(records)
+        if new_cache is not None:
+            new_cache[key] = (kind, deps, records)
+
+    if new_cache is not None and completed:
+        cache.clear()
+        cache.update(new_cache)
     return SimpleNamespace(meshes=meshes, curves=curves, gpencil=gpencil)
 
 

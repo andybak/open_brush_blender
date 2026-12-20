@@ -54,6 +54,23 @@ scene-linear premultiplied RGBA + optional Depth (meters) -> engine.py
 - `view_draw` debounces camera changes (`VIEWPORT_DELAY = 0.2`), dispatches
   `_ViewportJob` on a background daemon thread, and polls from a main-thread
   timer so background threads never touch a freed `RenderEngine`.
+- The viewport keeps its scene capture across camera-only changes.
+  `view_update` folds `depsgraph.updates` into a dirty set
+  (`scene_graph.collect_updates`), and `capture_scene(cache=, dirty=)` then
+  recaptures only instances whose object, data or instancer changed. Material
+  and node-tree edits, frame changes, and `use_curves`/Grease Pencil toggles
+  recapture everything.
+- Camera-independent results (surface meshes, EDGES-mode chains, contour
+  adjacency, GP fills) are memoised on the capture records, so they live
+  exactly as long as the record they came from.
+- `render_scene` caches `resolve_material` results (it re-reads the catalogue
+  JSON on every call) and merges items with the same material and transform
+  into one buffer and draw. Opaque items merge across the whole frame; blended
+  items merge only with identical neighbours, so compositing order is kept. A
+  draw slot remembers the meshes it was filled from, and a group with the same
+  meshes reuses it without rebuilding or uploading vertices.
+- Readback reuses staging buffers and copies color and depth in the same
+  submit as the draw; sRGB→linear decoding uses lookup tables.
 
 ## Color Management
 
@@ -67,6 +84,8 @@ scene-linear premultiplied RGBA + optional Depth (meters) -> engine.py
 
 - `QuadStripBrush` uses a fixed 1000-quad `MasterBrush` scratch buffer, so
   polylines longer than `MAX_CHUNK_PTS = 250` are split into overlapping chunks.
+  `strokes.py` replaces `MasterBrush.__init__` with a copy of a prebuilt
+  template (outside `openbrush/`, so `tools/sync_upstream.py` keeps it).
 - `Brush/Special/Intersection` (Unity geometry shader) resolves to
   `Fallback.wgsl`.
 - No cast shadows, volumes, or motion blur.

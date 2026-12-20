@@ -14,6 +14,7 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from .openbrush.brushes import STROKE_BRUSH_CLASSES
+from .openbrush.brushes.master_brush import MasterBrush
 from .openbrush.canvas import Canvas, Pointer
 from .openbrush.catalog import BrushCatalog, BrushDescriptor
 from .openbrush.geometry_pool import MeshData, Semantic, TexcoordInfo, VertexLayout
@@ -62,6 +63,53 @@ def ob_to_blender_points(pts: np.ndarray, scene_scale: float) -> np.ndarray:
     """(N, 3) Open Brush Y-up scaled units -> Blender Z-up meters."""
     inv_scale = 1.0 / max(float(scene_scale), 1e-9)
     return (np.asarray(pts, dtype=np.float64) @ R_B2OB) * inv_scale
+
+
+def _record_cache(rec) -> dict:
+    """Per-record memo for camera-independent results.
+
+    Capture records are reused by the viewport until their object changes, so
+    anything cached here is invalidated with them.
+    """
+    cache = rec.__dict__.get("_ob_cache")
+    if cache is None:
+        cache = rec._ob_cache = {}
+    return cache
+
+
+# ======================================================================================
+# MasterBrush scratch-buffer template
+# ======================================================================================
+
+def _install_master_brush_template() -> None:
+    """Build MasterBrush's 6000-vertex scratch lists once and copy them per stroke.
+
+    The vendored ``MasterBrush.__init__`` allocates ~42k Python objects for every
+    stroke chunk (~4 ms). Brushes only ever replace list elements, never mutate
+    the vectors in place, so a shallow copy of a prebuilt instance is equivalent
+    and ~30x faster. Done here rather than in ``openbrush/`` because
+    ``tools/sync_upstream.py`` overwrites the vendored package.
+    """
+    if getattr(MasterBrush, "_openbrush_blender_template", False):
+        return
+    original_init = MasterBrush.__init__
+    template = {}
+
+    def __init__(self):
+        if not template:
+            proto = MasterBrush.__new__(MasterBrush)
+            original_init(proto)
+            template.update(proto.__dict__)
+        for key, value in template.items():
+            if isinstance(value, (list, dict, set)):
+                value = value.copy()
+            setattr(self, key, value)
+
+    MasterBrush.__init__ = __init__
+    MasterBrush._openbrush_blender_template = True
+
+
+_install_master_brush_template()
 
 
 def _stable_seed(*parts) -> int:
@@ -400,6 +448,15 @@ def _make_submesh_data(
 
 
 def _mesh_surface_items(mesh_rec, st) -> List[DrawItem]:
+    key = ("surface", float(st.scene_scale), st.mesh_surface, st.surface_shader)
+    cache = _record_cache(mesh_rec)
+    items = cache.get(key)
+    if items is None:
+        items = cache[key] = _build_mesh_surface_items(mesh_rec, st)
+    return items
+
+
+def _build_mesh_surface_items(mesh_rec, st) -> List[DrawItem]:
     V_ob = blender_to_ob_points(mesh_rec.V, st.scene_scale)
     ln_ob = blender_to_ob_normals(mesh_rec.loop_normals.reshape(-1, 3)).reshape(
         mesh_rec.loop_normals.shape
@@ -440,8 +497,8 @@ def _vertex_normals_b(mesh_rec) -> np.ndarray:
     return np.where(norms > 1e-12, vn / np.maximum(norms, 1e-12), np.array([0.0, 0.0, 1.0]))
 
 
-def _extract_contour_edges(mesh_rec, cam, crease_angle_deg: float, allowed_mat_mask: np.ndarray):
-    """Select boundary, silhouette, crease, and sharp edges touching front-facing tris."""
+def _contour_topology(mesh_rec, allowed_mat_mask: np.ndarray):
+    """Camera-independent part of contour extraction: face normals and edge adjacency."""
     V = mesh_rec.V
     tris = mesh_rec.tris
     p0 = V[tris[:, 0]]
@@ -451,13 +508,7 @@ def _extract_contour_edges(mesh_rec, cam, crease_angle_deg: float, allowed_mat_m
     flen = np.linalg.norm(fn, axis=1, keepdims=True)
     valid = flen[:, 0] > 1e-12
     fn = np.where(valid[:, None], fn / np.maximum(flen, 1e-12), np.array([0.0, 0.0, 1.0]))
-
-    if cam.is_ortho:
-        front = (fn @ cam.cam_back_b) > 0.0
-    else:
-        centers = (p0 + p1 + p2) * (1.0 / 3.0)
-        to_cam = cam.cam_pos_b[None, :] - centers
-        front = (fn * to_cam).sum(axis=1) > 0.0
+    centers = (p0 + p1 + p2) * (1.0 / 3.0)
 
     # Map undirected edge (min_v, max_v) -> list of adjacent triangle indices
     edge_tris = {}
@@ -478,6 +529,26 @@ def _extract_contour_edges(mesh_rec, cam, crease_angle_deg: float, allowed_mat_m
         for i in np.flatnonzero(mesh_rec.sharp_edges):
             u, v = int(mesh_rec.edges[i, 0]), int(mesh_rec.edges[i, 1])
             sharp_set.add((u, v) if u < v else (v, u))
+    return fn, centers, edge_tris, sharp_set
+
+
+def _extract_contour_edges(mesh_rec, cam, crease_angle_deg: float, allowed_mat_mask: np.ndarray, topo_key=None):
+    """Select boundary, silhouette, crease, and sharp edges touching front-facing tris."""
+    topo = None
+    if topo_key is not None:
+        cache = _record_cache(mesh_rec)
+        topo = cache.get(topo_key)
+    if topo is None:
+        topo = _contour_topology(mesh_rec, allowed_mat_mask)
+        if topo_key is not None:
+            cache[topo_key] = topo
+    fn, centers, edge_tris, sharp_set = topo
+
+    if cam.is_ortho:
+        front = (fn @ cam.cam_back_b) > 0.0
+    else:
+        to_cam = cam.cam_pos_b[None, :] - centers
+        front = (fn * to_cam).sum(axis=1) > 0.0
 
     crease_cos = math.cos(math.radians(float(crease_angle_deg)))
     selected = []
@@ -557,6 +628,21 @@ def _chain_edges(edges: Sequence[Tuple[int, int]], V: np.ndarray, turn_cos: floa
     return chains
 
 
+def _edges_mode_chains(mesh_rec, mat_set) -> List[List[int]]:
+    """Chain polygon edges touching the requested material(s); camera-independent."""
+    if len(mat_set) == len(mesh_rec.materials):
+        edges = [(int(u), int(v)) for u, v in mesh_rec.edges]
+    else:
+        tri_mask = np.isin(mesh_rec.tri_mat, list(mat_set))
+        allowed_verts = set(int(v) for v in mesh_rec.tris[tri_mask].reshape(-1))
+        edges = [
+            (int(u), int(v))
+            for u, v in mesh_rec.edges
+            if int(u) in allowed_verts and int(v) in allowed_verts
+        ]
+    return _chain_edges(edges, mesh_rec.V)
+
+
 def _mesh_stroke_items(mesh_rec, cam, st, check=None) -> List[DrawItem]:
     items: List[DrawItem] = []
     # Group triangles by their effective stroke mode & material settings
@@ -569,7 +655,10 @@ def _mesh_stroke_items(mesh_rec, cam, st, check=None) -> List[DrawItem]:
     if not by_mat_mode:
         return items
 
-    vn = _vertex_normals_b(mesh_rec)
+    cache = _record_cache(mesh_rec)
+    vn = cache.get("vertex_normals")
+    if vn is None:
+        vn = cache["vertex_normals"] = _vertex_normals_b(mesh_rec)
     default_mat = next(iter(mesh_rec.materials.values()), None)
     radius_b = max(1e-4, 0.5 * float(st.mesh_stroke_size))
     surface_mode = st.mesh_surface
@@ -594,22 +683,17 @@ def _mesh_stroke_items(mesh_rec, cam, st, check=None) -> List[DrawItem]:
         if mode == 'EDGES':
             if len(mesh_rec.edges) == 0:
                 continue
-            # Filter polygon edges to those touching a vertex of the requested material(s)
-            if len(mat_set) == len(mesh_rec.materials):
-                edges = [(int(u), int(v)) for u, v in mesh_rec.edges]
-            else:
-                tri_mask = np.isin(mesh_rec.tri_mat, list(mat_set))
-                allowed_verts = set(int(v) for v in mesh_rec.tris[tri_mask].reshape(-1))
-                edges = [
-                    (int(u), int(v))
-                    for u, v in mesh_rec.edges
-                    if int(u) in allowed_verts and int(v) in allowed_verts
-                ]
+            chains_key = ("edge_chains", tuple(mat_indices))
+            chains = cache.get(chains_key)
+            if chains is None:
+                chains = cache[chains_key] = _edges_mode_chains(mesh_rec, mat_set)
         else:  # CONTOURS
             tri_mask = np.isin(mesh_rec.tri_mat, list(mat_set))
-            edges = _extract_contour_edges(mesh_rec, cam, st.crease_angle, tri_mask)
+            edges = _extract_contour_edges(
+                mesh_rec, cam, st.crease_angle, tri_mask, topo_key=("contour_topology", tuple(mat_indices))
+            )
+            chains = _chain_edges(edges, mesh_rec.V)
 
-        chains = _chain_edges(edges, mesh_rec.V)
         for ci, chain in enumerate(chains):
             if check is not None and ci % 32 == 0:
                 check()
@@ -725,6 +809,14 @@ def _triangulate_polygon_3d(pts: np.ndarray) -> np.ndarray:
 
 
 def _gp_fill_item(stroke, scene_scale: float) -> Optional[DrawItem]:
+    key = ("fill", float(scene_scale))
+    cache = _record_cache(stroke)
+    if key not in cache:
+        cache[key] = _build_gp_fill_item(stroke, scene_scale)
+    return cache[key]
+
+
+def _build_gp_fill_item(stroke, scene_scale: float) -> Optional[DrawItem]:
     if len(stroke.P) < 3 or stroke.fill_alpha <= 0.004:
         return None
     pts_b = stroke.P

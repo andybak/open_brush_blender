@@ -144,6 +144,8 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
 
     def view_update(self, context, depsgraph):
         view = self._viewport()
+        view.capture_dirty = scene_graph.collect_updates(depsgraph, view.capture_dirty)
+        view.capture = None
         view.dirty = True
         view.changed = time.perf_counter()
 
@@ -168,7 +170,7 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
             view.cancel()
             if renderer_mod.has_wgpu() and now - view.changed >= VIEWPORT_DELAY:
                 view.dirty = False
-                view.job = _viewport_job(context, depsgraph)
+                view.job = _viewport_job(context, depsgraph, view)
         if (view.dirty and renderer_mod.has_wgpu()) or (view.job is not None and not view.job.done):
             self._poll(view)
         if view.job is not None and view.job.image is not None:
@@ -222,6 +224,13 @@ class _Viewport:
         self.key = None
         self.changed = 0.0
         self.polling = False
+        # Scene capture reused across camera-only changes. capture_cache holds
+        # per-instance records; capture_dirty names IDs changed since the last
+        # capture (None = recapture everything).
+        self.capture = None
+        self.capture_key = None
+        self.capture_cache = {}
+        self.capture_dirty = None
 
     def cancel(self):
         if self.job is not None:
@@ -229,13 +238,28 @@ class _Viewport:
             self.job = None
 
 
-def _viewport_job(context, depsgraph):
+def _viewport_capture(depsgraph, st, use_gp: bool, view):
+    """Return the scene capture, reusing records that have not changed."""
+    key = (use_gp, bool(st.use_curves), depsgraph.view_layer.name, st.frame)
+    if key != view.capture_key:
+        view.capture_key = key
+        view.capture = None
+        view.capture_dirty = None
+    if view.capture is None:
+        view.capture = scene_graph.capture_scene(
+            depsgraph, st, use_gpencil=use_gp, cache=view.capture_cache, dirty=view.capture_dirty
+        )
+        view.capture_dirty = set()
+    return view.capture
+
+
+def _viewport_job(context, depsgraph, view):
     scene = depsgraph.scene
     region, rv3d, space = context.region, context.region_data, context.space_data
     st = frame_settings(scene)
     st.supersample = 1
     use_gp = scene_graph.gpencil_enabled(depsgraph, st) and not space.show_object_viewport_grease_pencil
-    capture = scene_graph.capture_scene(depsgraph, st, use_gpencil=use_gp)
+    capture = _viewport_capture(depsgraph, st, use_gp, view)
     k = max(0.25, min(1.0, float(st.viewport_scale)))
     w = max(1, int(region.width * k))
     h = max(1, int(region.height * k))
