@@ -415,6 +415,97 @@ class PNGAndPreferencesTest(unittest.TestCase):
         if target in sys.path:
             sys.path.remove(target)
 
+    def test_gpencil_panel_viewport_toggle(self):
+        from types import SimpleNamespace
+
+        def make_view(shading, ptr, has_attr=True):
+            ns = SimpleNamespace(
+                shading=SimpleNamespace(type=shading),
+                as_pointer=lambda p=ptr: p,
+            )
+            if has_attr:
+                ns.show_object_viewport_grease_pencil = True
+            return SimpleNamespace(type='VIEW_3D', spaces=SimpleNamespace(active=ns)), ns
+
+        solid_area, solid_space = make_view('SOLID', 1)
+        rendered_area, rendered_space = make_view('RENDERED', 2)
+        dup_area, _ = make_view('SOLID', 1)
+        props_area = SimpleNamespace(type='PROPERTIES', spaces=SimpleNamespace(active=SimpleNamespace()))
+
+        # Returns both SOLID and RENDERED viewports, skips non-VIEW_3D, deduplicates by pointer
+        ctx = SimpleNamespace(
+            screen=SimpleNamespace(areas=[props_area, solid_area, rendered_area, dup_area]),
+            window_manager=SimpleNamespace(windows=[]),
+        )
+        self.assertEqual(addon.ui._viewport_spaces(ctx), [solid_space, rendered_space])
+
+        # Falls back to other windows when active screen has no VIEW_3D
+        other_area, other_space = make_view('WIREFRAME', 3)
+        ctx_no_view = SimpleNamespace(
+            screen=SimpleNamespace(areas=[props_area]),
+            window_manager=SimpleNamespace(windows=[SimpleNamespace(screen=SimpleNamespace(areas=[other_area]))]),
+        )
+        self.assertEqual(addon.ui._viewport_spaces(ctx_no_view), [other_space])
+
+        # Draw keeps viewport toggle active even when use_gpencil is False
+        class FakeWidget:
+            def __init__(self, calls, heading=None):
+                self.calls = calls
+                self.heading = heading
+                self.active = True
+
+            def prop(self, data, prop_name, **kw):
+                self.calls.append((data, prop_name, self.active, self.heading, kw))
+
+        class FakeLayout:
+            def __init__(self):
+                self.use_property_split = False
+                self.use_property_decorate = False
+                self.active = True
+                self.col_calls = []
+                self.row_calls = []
+                self.cols = []
+                self.rows = []
+                self.separators = 0
+
+            def column(self):
+                w = FakeWidget(self.col_calls)
+                self.cols.append(w)
+                return w
+
+            def separator(self):
+                self.separators += 1
+
+            def row(self, heading=None):
+                w = FakeWidget(self.row_calls, heading=heading)
+                self.rows.append(w)
+                return w
+
+        st = SimpleNamespace(use_gpencil=False, gp_brush='Ink', gp_size_scale=1.0, gp_fills=True)
+        draw_ctx = SimpleNamespace(
+            scene=SimpleNamespace(openbrush=st),
+            screen=SimpleNamespace(areas=[solid_area]),
+            window_manager=SimpleNamespace(windows=[]),
+        )
+        layout = FakeLayout()
+        panel = SimpleNamespace(
+            layout=layout,
+            props=addon.ui.OPENBRUSH_PT_gpencil.props,
+            _layout=lambda: addon.ui.OPENBRUSH_PT_gpencil._layout(panel),
+        )
+        addon.ui.OPENBRUSH_PT_gpencil.draw(panel, draw_ctx)
+        self.assertTrue(layout.active)
+        self.assertEqual(len(layout.cols), 1)
+        self.assertFalse(layout.cols[0].active)
+        self.assertEqual([c[1] for c in layout.col_calls], ["gp_brush", "gp_size_scale", "gp_fills"])
+        self.assertEqual(layout.separators, 1)
+        self.assertEqual(len(layout.row_calls), 1)
+        data, prop_name, is_active, heading, _kw = layout.row_calls[0]
+        self.assertIs(data, solid_space)
+        self.assertEqual(prop_name, "show_object_viewport_grease_pencil")
+        self.assertTrue(is_active)
+        self.assertEqual(heading, "Viewport")
+
 
 if __name__ == "__main__":
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []

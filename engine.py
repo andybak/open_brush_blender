@@ -164,6 +164,10 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
         )
         now = time.perf_counter()
         if key != view.key:
+            if view.key is not None and key[2] != view.key[2] and context.screen is not None:
+                for area in context.screen.areas:
+                    if area.type == 'PROPERTIES':
+                        area.tag_redraw()
             view.key = key
             view.dirty = True
             view.changed = now

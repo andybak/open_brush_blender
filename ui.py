@@ -43,12 +43,28 @@ def _builtin_panels():
             yield panel
 
 
-def _rendered_views(context):
-    if context.screen is None:
-        return
-    for area in context.screen.areas:
-        if area.type == 'VIEW_3D' and area.spaces.active.shading.type == 'RENDERED':
-            yield area.spaces.active
+def _viewport_spaces(context):
+    """3D viewport spaces in the active screen, or across open windows if the active screen has none."""
+    seen = set()
+    spaces = []
+
+    def collect(screen):
+        if screen is None:
+            return
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                space = area.spaces.active
+                if space is not None and hasattr(space, "show_object_viewport_grease_pencil"):
+                    ptr = space.as_pointer()
+                    if ptr not in seen:
+                        seen.add(ptr)
+                        spaces.append(space)
+
+    collect(context.screen)
+    if not spaces and getattr(context, "window_manager", None) is not None:
+        for window in context.window_manager.windows:
+            collect(window.screen)
+    return spaces
 
 
 def _subproc_kwargs():
@@ -306,9 +322,19 @@ class OPENBRUSH_PT_gpencil(_RenderPanel, Panel):
     props = ("gp_brush", "gp_size_scale", "gp_fills")
 
     def draw(self, context):
-        super().draw(context)
-        for space in _rendered_views(context):
-            self.layout.prop(space, "show_object_viewport_grease_pencil", text="Blender's Strokes in Viewport")
+        layout = self._layout()
+        st = context.scene.openbrush
+        col = layout.column()
+        col.active = st.use_gpencil
+        for p in self.props:
+            col.prop(st, p)
+        views = _viewport_spaces(context)
+        if views:
+            layout.separator()
+            for idx, space in enumerate(views, 1):
+                heading = "Viewport" if len(views) == 1 else f"Viewport {idx}"
+                row = layout.row(heading=heading)
+                row.prop(space, "show_object_viewport_grease_pencil", text="Blender Rendering")
 
 
 class OPENBRUSH_PT_animation(_RenderPanel, Panel):
