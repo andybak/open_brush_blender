@@ -420,7 +420,10 @@ class PNGAndPreferencesTest(unittest.TestCase):
 
         def make_view(shading, ptr, has_attr=True):
             ns = SimpleNamespace(
-                shading=SimpleNamespace(type=shading),
+                shading=SimpleNamespace(
+                    type=shading,
+                    openbrush=SimpleNamespace(gp_blender_rendering=True, gp_suppressed=False),
+                ),
                 as_pointer=lambda p=ptr: p,
             )
             if has_attr:
@@ -501,10 +504,124 @@ class PNGAndPreferencesTest(unittest.TestCase):
         self.assertEqual(layout.separators, 1)
         self.assertEqual(len(layout.row_calls), 1)
         data, prop_name, is_active, heading, _kw = layout.row_calls[0]
-        self.assertIs(data, solid_space)
-        self.assertEqual(prop_name, "show_object_viewport_grease_pencil")
+        self.assertIs(data, solid_space.shading.openbrush)
+        self.assertEqual(prop_name, "gp_blender_rendering")
         self.assertTrue(is_active)
         self.assertEqual(heading, "Viewport")
+
+    def test_viewport_gp_sync_modes_and_engines(self):
+        sc = bpy.context.scene
+        sc.render.engine = 'OPENBRUSH'
+        sc.openbrush.use_gpencil = True
+        space = next(a.spaces.active for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+        ob_vp = space.shading.openbrush
+        space.show_object_viewport_grease_pencil = True
+        ob_vp.gp_suppressed = False
+        ob_vp.gp_blender_rendering = True
+        space.shading.type = 'RENDERED'
+        addon.engine.sync_viewport_gp_all()
+
+        # Turning off Blender Rendering suppresses Blender's GP in Rendered mode
+        ob_vp.gp_blender_rendering = False
+        self.assertFalse(space.show_object_viewport_grease_pencil)
+        self.assertTrue(ob_vp.gp_suppressed)
+
+        # Preview modes keep Blender's GP visible
+        for mode in ('SOLID', 'WIREFRAME', 'MATERIAL'):
+            space.shading.type = mode
+            addon.engine.sync_viewport_gp_all()
+            self.assertTrue(space.show_object_viewport_grease_pencil, mode)
+            self.assertFalse(ob_vp.gp_suppressed, mode)
+
+        # Returning to Rendered mode suppresses Blender's GP again
+        space.shading.type = 'RENDERED'
+        addon.engine.sync_viewport_gp_all()
+        self.assertFalse(space.show_object_viewport_grease_pencil)
+        self.assertTrue(ob_vp.gp_suppressed)
+
+        # Switching away from Open Brush restores Blender's GP
+        sc.render.engine = 'BLENDER_WORKBENCH'
+        addon.engine.sync_viewport_gp_all()
+        self.assertTrue(space.show_object_viewport_grease_pencil)
+        self.assertFalse(ob_vp.gp_suppressed)
+
+        # Switching back to Open Brush suppresses again; disabling use_gpencil restores
+        sc.render.engine = 'OPENBRUSH'
+        addon.engine.sync_viewport_gp_all()
+        self.assertFalse(space.show_object_viewport_grease_pencil)
+        self.assertTrue(ob_vp.gp_suppressed)
+        sc.openbrush.use_gpencil = False
+        self.assertTrue(space.show_object_viewport_grease_pencil)
+        self.assertFalse(ob_vp.gp_suppressed)
+
+        # Re-enabling use_gpencil suppresses again; manually re-enabling eye icon flips toggle
+        sc.openbrush.use_gpencil = True
+        self.assertFalse(space.show_object_viewport_grease_pencil)
+        self.assertTrue(ob_vp.gp_suppressed)
+        space.show_object_viewport_grease_pencil = True
+        addon.engine.sync_viewport_gp_all()
+        self.assertFalse(ob_vp.gp_suppressed)
+        self.assertTrue(ob_vp.gp_blender_rendering)
+
+        # Manual hide in Solid mode is respected and never overwritten
+        ob_vp.gp_blender_rendering = False
+        space.shading.type = 'SOLID'
+        addon.engine.sync_viewport_gp_all()
+        space.show_object_viewport_grease_pencil = False
+        space.shading.type = 'RENDERED'
+        addon.engine.sync_viewport_gp_all()
+        self.assertFalse(ob_vp.gp_suppressed)
+        space.shading.type = 'SOLID'
+        addon.engine.sync_viewport_gp_all()
+        self.assertFalse(space.show_object_viewport_grease_pencil)
+
+        # Clean up
+        space.show_object_viewport_grease_pencil = True
+        ob_vp.gp_blender_rendering = True
+        ob_vp.gp_suppressed = False
+
+    def test_viewport_gp_save_and_reload_clean(self):
+        sc = bpy.context.scene
+        sc.render.engine = 'OPENBRUSH'
+        sc.openbrush.use_gpencil = True
+        space = next(a.spaces.active for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+        ob_vp = space.shading.openbrush
+        space.shading.type = 'RENDERED'
+        space.show_object_viewport_grease_pencil = True
+        ob_vp.gp_suppressed = False
+        ob_vp.gp_blender_rendering = False
+
+        self.assertFalse(space.show_object_viewport_grease_pencil)
+        self.assertTrue(ob_vp.gp_suppressed)
+
+        blend_path = os.path.join(TMP, "gp_viewport_clean.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+
+        # After save_post, live viewport remains suppressed
+        self.assertFalse(space.show_object_viewport_grease_pencil)
+        self.assertTrue(ob_vp.gp_suppressed)
+
+        # Unregistering restores Blender's GP cleanly
+        addon.unregister()
+        try:
+            space_unreg = next(a.spaces.active for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+            self.assertTrue(space_unreg.show_object_viewport_grease_pencil)
+        finally:
+            addon.register()
+
+        # Re-open saved file: gp_blender_rendering persists, SOLID mode keeps GP visible
+        bpy.ops.wm.open_mainfile(filepath=blend_path)
+        space2 = next(a.spaces.active for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+        ob_vp2 = space2.shading.openbrush
+        self.assertFalse(ob_vp2.gp_blender_rendering)
+        space2.shading.type = 'SOLID'
+        addon.engine.sync_viewport_gp_all()
+        self.assertTrue(space2.show_object_viewport_grease_pencil)
+        self.assertFalse(ob_vp2.gp_suppressed)
+
+        # Clean up
+        ob_vp2.gp_blender_rendering = True
+        space2.show_object_viewport_grease_pencil = True
 
 
 if __name__ == "__main__":

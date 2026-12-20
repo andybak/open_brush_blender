@@ -71,6 +71,13 @@ scene-linear premultiplied RGBA + optional Depth (meters) -> engine.py
   meshes reuses it without rebuilding or uploading vertices.
 - Readback reuses staging buffers and copies color and depth in the same
   submit as the draw; sRGB→linear decoding uses lookup tables.
+- Per-viewport Grease Pencil mode (`View3DShading.openbrush.gp_blender_rendering`)
+  suppresses Blender's `show_object_viewport_grease_pencil` only while a
+  viewport is in `RENDERED` mode under Open Brush (via `msgbus` plus a
+  read-only `SpaceView3D` draw-handler fallback), keeping Blender's Grease
+  Pencil preview active in Wireframe, Solid, and Material Preview and restoring
+  it on mode/engine switches, save (`save_pre`/`save_post`), and add-on
+  unregister.
 
 ## Color Management
 

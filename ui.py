@@ -54,7 +54,11 @@ def _viewport_spaces(context):
         for area in screen.areas:
             if area.type == 'VIEW_3D':
                 space = area.spaces.active
-                if space is not None and hasattr(space, "show_object_viewport_grease_pencil"):
+                if (
+                    space is not None
+                    and hasattr(space, "show_object_viewport_grease_pencil")
+                    and getattr(getattr(space, "shading", None), "openbrush", None) is not None
+                ):
                     ptr = space.as_pointer()
                     if ptr not in seen:
                         seen.add(ptr)
@@ -334,7 +338,7 @@ class OPENBRUSH_PT_gpencil(_RenderPanel, Panel):
             for idx, space in enumerate(views, 1):
                 heading = "Viewport" if len(views) == 1 else f"Viewport {idx}"
                 row = layout.row(heading=heading)
-                row.prop(space, "show_object_viewport_grease_pencil", text="Blender Rendering")
+                row.prop(space.shading.openbrush, "gp_blender_rendering", text="Blender Rendering")
 
 
 class OPENBRUSH_PT_animation(_RenderPanel, Panel):

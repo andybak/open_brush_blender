@@ -84,6 +84,18 @@ MESH_STROKES_ITEMS = (
 MATERIAL_MESH_STROKES_ITEMS = (("SCENE", "Scene", "Use the scene mesh stroke mode"),) + MESH_STROKES_ITEMS
 
 
+def _on_use_gpencil_update(_self, _context):
+    from . import engine
+
+    engine.sync_viewport_gp_all()
+
+
+def _on_gp_blender_rendering_update(self, _context):
+    from . import engine
+
+    engine.on_gp_blender_rendering_changed(self)
+
+
 class OpenBrushSettings(PropertyGroup):
     # General
     scene_scale: FloatProperty(
@@ -209,6 +221,7 @@ class OpenBrushSettings(PropertyGroup):
         name="Grease Pencil",
         default=True,
         description="Render Grease Pencil objects as Open Brush strokes (off leaves them to Blender)",
+        update=_on_use_gpencil_update,
     )
     gp_brush: EnumProperty(
         name="Brush",
@@ -302,7 +315,26 @@ class OpenBrushMaterialSettings(PropertyGroup):
     )
 
 
-classes = (OpenBrushSettings, OpenBrushMaterialSettings)
+class OpenBrushViewportSettings(PropertyGroup):
+    gp_blender_rendering: BoolProperty(
+        name="Blender Rendering",
+        default=True,
+        description=(
+            "Use Blender's Grease Pencil renderer in Rendered viewport mode "
+            "(off uses Open Brush in Rendered mode while keeping Blender's preview active "
+            "in Wireframe, Solid, and Material Preview)"
+        ),
+        update=_on_gp_blender_rendering_update,
+    )
+    gp_suppressed: BoolProperty(
+        name="GP Suppressed",
+        default=False,
+        options={'HIDDEN'},
+        description="Internal: Open Brush hid Blender's Grease Pencil for Rendered mode",
+    )
+
+
+classes = (OpenBrushSettings, OpenBrushMaterialSettings, OpenBrushViewportSettings)
 
 
 def register():
@@ -310,9 +342,11 @@ def register():
         bpy.utils.register_class(c)
     bpy.types.Scene.openbrush = PointerProperty(type=OpenBrushSettings)
     bpy.types.Material.openbrush = PointerProperty(type=OpenBrushMaterialSettings)
+    bpy.types.View3DShading.openbrush = PointerProperty(type=OpenBrushViewportSettings)
 
 
 def unregister():
+    del bpy.types.View3DShading.openbrush
     del bpy.types.Material.openbrush
     del bpy.types.Scene.openbrush
     for c in reversed(classes):

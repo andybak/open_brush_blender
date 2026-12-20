@@ -18,6 +18,10 @@ from . import scene_graph
 
 VIEWPORT_DELAY = 0.2  # seconds the viewport must hold still before rendering
 
+_MSGBUS_OWNER = object()
+_draw_handler = None
+_syncing_gp = False
+
 
 class Cancelled(Exception):
     pass
@@ -158,19 +162,26 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
             region.width,
             region.height,
             context.space_data.show_object_viewport_grease_pencil,
+            _gp_blender_rendering(context.space_data),
             tuple(map(tuple, rv3d.view_matrix)),
             tuple(map(tuple, rv3d.window_matrix)),
             scene.frame_current,
         )
         now = time.perf_counter()
         if key != view.key:
-            if view.key is not None and key[2] != view.key[2] and context.screen is not None:
+            if (
+                view.key is not None
+                and (key[2] != view.key[2] or key[3] != view.key[3])
+                and context.screen is not None
+            ):
                 for area in context.screen.areas:
                     if area.type == 'PROPERTIES':
                         area.tag_redraw()
             view.key = key
             view.dirty = True
             view.changed = now
+        if _needs_viewport_gp_sync(context.space_data, scene, depsgraph.view_layer):
+            _schedule_viewport_gp_sync()
         if view.dirty:
             view.cancel()
             if renderer_mod.has_wgpu() and now - view.changed >= VIEWPORT_DELAY:
@@ -263,7 +274,11 @@ def _viewport_job(context, depsgraph, view):
     region, rv3d, space = context.region, context.region_data, context.space_data
     st = frame_settings(scene)
     st.supersample = 1
-    use_gp = scene_graph.gpencil_enabled(depsgraph, st) and not space.show_object_viewport_grease_pencil
+    use_gp = (
+        scene_graph.gpencil_enabled(depsgraph, st)
+        and not space.show_object_viewport_grease_pencil
+        and not _gp_blender_rendering(space)
+    )
     capture = _viewport_capture(depsgraph, st, use_gp, view)
     k = max(0.25, min(1.0, float(st.viewport_scale)))
     w = max(1, int(region.width * k))
@@ -325,6 +340,205 @@ def _texture(pixels: np.ndarray):
     return gpu.types.GPUTexture((w, h), format='RGBA16F', data=gpu.types.Buffer('FLOAT', len(data), data))
 
 
+def _viewport_settings(space):
+    shading = getattr(space, "shading", None)
+    return getattr(shading, "openbrush", None) if shading is not None else None
+
+
+def _gp_blender_rendering(space) -> bool:
+    ob_vp = _viewport_settings(space)
+    return bool(ob_vp.gp_blender_rendering) if ob_vp is not None else True
+
+
+def _want_suppress_gp(space, scene, view_layer=None) -> bool:
+    if scene is None or scene.render.engine != 'OPENBRUSH':
+        return False
+    st = getattr(scene, "openbrush", None)
+    if st is None or not st.use_gpencil:
+        return False
+    if view_layer is not None and not getattr(view_layer, "use_grease_pencil", True):
+        return False
+    shading = getattr(space, "shading", None)
+    if shading is None or shading.type != 'RENDERED':
+        return False
+    return not _gp_blender_rendering(space)
+
+
+def _needs_viewport_gp_sync(space, scene, view_layer=None) -> bool:
+    if not hasattr(space, "show_object_viewport_grease_pencil"):
+        return False
+    ob_vp = _viewport_settings(space)
+    if ob_vp is None:
+        return False
+    if _want_suppress_gp(space, scene, view_layer):
+        return bool(space.show_object_viewport_grease_pencil)
+    return bool(ob_vp.gp_suppressed)
+
+
+def sync_viewport_gp(space, scene, view_layer=None) -> tuple[bool, bool]:
+    """Synchronize ``show_object_viewport_grease_pencil`` for one 3D viewport.
+
+    Returns ``(view_changed, ui_changed)``.
+    """
+    ob_vp = _viewport_settings(space)
+    if ob_vp is None or not hasattr(space, "show_object_viewport_grease_pencil"):
+        return (False, False)
+    want = _want_suppress_gp(space, scene, view_layer)
+    suppressed = bool(ob_vp.gp_suppressed)
+    visible = bool(space.show_object_viewport_grease_pencil)
+    if want:
+        if not suppressed and visible:
+            space.show_object_viewport_grease_pencil = False
+            ob_vp.gp_suppressed = True
+            return (True, False)
+        if suppressed and visible:
+            # User manually re-enabled Blender's GP eye icon in Rendered mode.
+            ob_vp.gp_suppressed = False
+            ob_vp.gp_blender_rendering = True
+            return (False, True)
+        return (False, False)
+    if suppressed:
+        ob_vp.gp_suppressed = False
+        if not visible:
+            space.show_object_viewport_grease_pencil = True
+            return (True, False)
+    return (False, False)
+
+
+def _iter_viewport_spaces():
+    if not hasattr(bpy.data, "screens"):
+        return
+    active_screens = {}
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is not None:
+        for window in wm.windows:
+            scr = getattr(window, "screen", None)
+            if scr is not None:
+                active_screens[scr.as_pointer()] = (window.scene, window.view_layer)
+    for screen in bpy.data.screens:
+        win_info = active_screens.get(screen.as_pointer())
+        for area in screen.areas:
+            active_space = area.spaces.active if area.type == 'VIEW_3D' else None
+            for space in area.spaces:
+                if space.type != 'VIEW_3D' or not hasattr(space, "show_object_viewport_grease_pencil"):
+                    continue
+                if win_info is not None and area.type == 'VIEW_3D' and space == active_space:
+                    yield screen, area, space, win_info[0], win_info[1]
+                else:
+                    yield screen, area, space, None, None
+
+
+def sync_viewport_gp_all() -> bool:
+    """Synchronize Grease Pencil viewport visibility across all 3D viewports."""
+    global _syncing_gp
+    if _syncing_gp or not hasattr(bpy.data, "screens"):
+        return False
+    _syncing_gp = True
+    changed = False
+    try:
+        for screen, area, space, scene, view_layer in _iter_viewport_spaces():
+            view_changed, ui_changed = sync_viewport_gp(space, scene, view_layer)
+            if view_changed:
+                changed = True
+                area.tag_redraw()
+            if ui_changed:
+                changed = True
+                for other in screen.areas:
+                    if other.type == 'PROPERTIES':
+                        other.tag_redraw()
+    finally:
+        _syncing_gp = False
+    return changed
+
+
+def on_gp_blender_rendering_changed(ob_vp) -> None:
+    """Apply a user toggle of ``View3DShading.openbrush.gp_blender_rendering``."""
+    global _syncing_gp
+    if _syncing_gp or not hasattr(bpy.data, "screens"):
+        return
+    _syncing_gp = True
+    try:
+        for _screen, area, space, scene, view_layer in _iter_viewport_spaces():
+            if _viewport_settings(space) != ob_vp:
+                continue
+            if ob_vp.gp_blender_rendering:
+                space.show_object_viewport_grease_pencil = True
+                ob_vp.gp_suppressed = False
+                area.tag_redraw()
+            elif _want_suppress_gp(space, scene, view_layer):
+                space.show_object_viewport_grease_pencil = False
+                ob_vp.gp_suppressed = True
+                area.tag_redraw()
+            elif ob_vp.gp_suppressed:
+                space.show_object_viewport_grease_pencil = True
+                ob_vp.gp_suppressed = False
+                area.tag_redraw()
+            break
+    finally:
+        _syncing_gp = False
+
+
+def restore_suppressed_viewport_gp(redraw: bool = True) -> None:
+    """Restore ``show_object_viewport_grease_pencil`` on any viewport Open Brush suppressed."""
+    global _syncing_gp
+    if _syncing_gp or not hasattr(bpy.data, "screens"):
+        return
+    _syncing_gp = True
+    try:
+        for screen in bpy.data.screens:
+            for area in screen.areas:
+                for space in area.spaces:
+                    if space.type != 'VIEW_3D' or not hasattr(space, "show_object_viewport_grease_pencil"):
+                        continue
+                    ob_vp = _viewport_settings(space)
+                    if ob_vp is not None and ob_vp.gp_suppressed:
+                        ob_vp.gp_suppressed = False
+                        if not space.show_object_viewport_grease_pencil:
+                            space.show_object_viewport_grease_pencil = True
+                            if redraw:
+                                area.tag_redraw()
+    finally:
+        _syncing_gp = False
+
+
+def _deferred_viewport_gp_sync():
+    sync_viewport_gp_all()
+    return None
+
+
+def _schedule_viewport_gp_sync() -> None:
+    if not bpy.app.timers.is_registered(_deferred_viewport_gp_sync):
+        bpy.app.timers.register(_deferred_viewport_gp_sync, first_interval=0.0)
+
+
+def _view3d_draw_sync() -> None:
+    space = getattr(bpy.context, "space_data", None)
+    if space is None or getattr(space, "type", None) != 'VIEW_3D':
+        return
+    scene = getattr(bpy.context, "scene", None)
+    view_layer = getattr(bpy.context, "view_layer", None)
+    if _needs_viewport_gp_sync(space, scene, view_layer):
+        _schedule_viewport_gp_sync()
+
+
+def _subscribe_viewport_gp_msgbus() -> None:
+    bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
+    for key in (
+        (bpy.types.View3DShading, "type"),
+        (bpy.types.RenderSettings, "engine"),
+        (bpy.types.SpaceView3D, "show_object_viewport_grease_pencil"),
+        (bpy.types.Window, "workspace"),
+        (bpy.types.Window, "screen"),
+        (bpy.types.Window, "scene"),
+    ):
+        bpy.msgbus.subscribe_rna(
+            key=key,
+            owner=_MSGBUS_OWNER,
+            args=(),
+            notify=sync_viewport_gp_all,
+        )
+
+
 # Screen ID property left by an earlier version that switched Blender's Grease
 # Pencil drawing off in 3D views (list of area indices it changed).
 LEGACY_GP_OVERLAY_MARK = "openbrush_gp_overlay_init"
@@ -338,6 +552,8 @@ def restore_gp_overlay(_dummy=None):
     marker is then removed, so this runs once per file and leaves every other
     view as the user set it.
     """
+    if not hasattr(bpy.data, "screens"):
+        return None
     for screen in bpy.data.screens:
         marked = screen.get(LEGACY_GP_OVERLAY_MARK)
         if marked is None:
@@ -354,18 +570,62 @@ def restore_gp_overlay(_dummy=None):
     return None
 
 
+@persistent
+def _on_load_post(_dummy=None):
+    restore_gp_overlay()
+    _subscribe_viewport_gp_msgbus()
+    sync_viewport_gp_all()
+
+
+@persistent
+def _on_save_pre(_dummy=None):
+    restore_suppressed_viewport_gp(redraw=False)
+
+
+@persistent
+def _on_save_post(_dummy=None):
+    sync_viewport_gp_all()
+
+
+def _startup_sync():
+    restore_gp_overlay()
+    _subscribe_viewport_gp_msgbus()
+    sync_viewport_gp_all()
+    return None
+
+
 def register():
+    global _draw_handler
     bpy.utils.register_class(OpenBrushRenderEngine)
-    bpy.app.handlers.load_post.append(restore_gp_overlay)
+    bpy.app.handlers.load_post.append(_on_load_post)
+    bpy.app.handlers.save_pre.append(_on_save_pre)
+    bpy.app.handlers.save_post.append(_on_save_post)
+    _subscribe_viewport_gp_msgbus()
+    if _draw_handler is None:
+        _draw_handler = bpy.types.SpaceView3D.draw_handler_add(
+            _view3d_draw_sync, (), 'WINDOW', 'POST_PIXEL'
+        )
     # Also fix up the file that is already open; bpy.data may be restricted
     # while add-ons register, so defer to a timer.
-    bpy.app.timers.register(restore_gp_overlay, first_interval=0.0)
+    bpy.app.timers.register(_startup_sync, first_interval=0.0)
 
 
 def unregister():
-    if restore_gp_overlay in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(restore_gp_overlay)
-    if bpy.app.timers.is_registered(restore_gp_overlay):
-        bpy.app.timers.unregister(restore_gp_overlay)
+    global _draw_handler
+    if bpy.app.timers.is_registered(_startup_sync):
+        bpy.app.timers.unregister(_startup_sync)
+    if bpy.app.timers.is_registered(_deferred_viewport_gp_sync):
+        bpy.app.timers.unregister(_deferred_viewport_gp_sync)
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+    if _on_save_pre in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(_on_save_pre)
+    if _on_save_post in bpy.app.handlers.save_post:
+        bpy.app.handlers.save_post.remove(_on_save_post)
+    bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
+    if _draw_handler is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_draw_handler, 'WINDOW')
+        _draw_handler = None
+    restore_suppressed_viewport_gp(redraw=True)
     bpy.utils.unregister_class(OpenBrushRenderEngine)
     renderer_mod.shutdown()
