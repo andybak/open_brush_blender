@@ -16,6 +16,7 @@ from . import renderer as renderer_mod
 from . import scene_graph
 
 VIEWPORT_DELAY = 0.2  # seconds the viewport must hold still before rendering
+GP_OVERLAY_INIT = "openbrush_gp_overlay_init"  # screen ID property: area indices already set up
 
 
 class Cancelled(Exception):
@@ -153,6 +154,7 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
         view = self._viewport()
         scene = depsgraph.scene
         region, rv3d = context.region, context.region_data
+        _default_gp_overlay_off(context.space_data)
         key = (
             region.width,
             region.height,
@@ -209,6 +211,45 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
             return None
 
         bpy.app.timers.register(tick, first_interval=0.1)
+
+
+_gp_overlay_seen = set()
+
+
+def _default_gp_overlay_off(space) -> None:
+    """Hide Blender's own Grease Pencil drawing in a 3D view the first time it renders with Open Brush.
+
+    ``show_object_viewport_grease_pencil`` is Blender's setting and defaults to
+    on, which makes the engine skip Grease Pencil so strokes are not drawn
+    twice. Each view is switched off once, so the user's later choice in the
+    Grease Pencil panel sticks. Draw callbacks should not write UI state, so the
+    change runs from a timer.
+    """
+    if not hasattr(space, "show_object_viewport_grease_pencil"):
+        return
+    ptr = space.as_pointer()
+    if ptr in _gp_overlay_seen:
+        return
+    _gp_overlay_seen.add(ptr)
+    bpy.app.timers.register(lambda: _apply_gp_overlay_default(ptr), first_interval=0.0)
+
+
+def _apply_gp_overlay_default(ptr: int):
+    """Timer: find the 3D view by pointer (it may have been closed) and switch its overlay off once."""
+    for window in bpy.context.window_manager.windows:
+        screen = window.screen
+        for index, area in enumerate(screen.areas):
+            for space in area.spaces:
+                if space.as_pointer() != ptr:
+                    continue
+                # Recorded on the screen so a saved file keeps the user's choice.
+                done = [int(i) for i in screen.get(GP_OVERLAY_INIT, [])]
+                if index not in done:
+                    space.show_object_viewport_grease_pencil = False
+                    screen[GP_OVERLAY_INIT] = done + [index]
+                    area.tag_redraw()
+                return None
+    return None
 
 
 class _Viewport:

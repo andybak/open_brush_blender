@@ -41,6 +41,9 @@ Transform** in the Open Brush panel so AgX/Filmic do not alter brush colors.
   radius and tilt) and `CURVES` objects as Open Brush strokes.
 - **Grease Pencil**: Supports legacy `GPENCIL` (<=4.2) and `GREASEPENCIL` v3
   (4.3+), including strokes, cyclic loops, opacity, and triangulated fills.
+  The first time a 3D view renders with Open Brush, Blender's own Grease Pencil
+  drawing (**Blender's Strokes in Viewport**) is switched off there so the
+  viewport shows Open Brush strokes; turning it back on sticks.
 - **Baking**: **Bake Open Brush Strokes to Mesh** converts selected Curve and
   Grease Pencil objects to Blender meshes with `Col` color attributes and
   `UVMap`.

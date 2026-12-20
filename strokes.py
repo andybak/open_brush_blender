@@ -187,6 +187,32 @@ def _dedupe_polyline(
     return pts[idx], radii[idx], (tilts[idx] if tilts is not None else None)
 
 
+def _sqr_rows(v: np.ndarray) -> np.ndarray:
+    """Row-wise ``Vec3.sqr_magnitude``, in the same operation order."""
+    return v[:, 0] * v[:, 0] + v[:, 1] * v[:, 1] + v[:, 2] * v[:, 2]
+
+
+def _normalize_rows(v: np.ndarray) -> np.ndarray:
+    """Row-wise ``Vec3.normalized``: zero vector at or below magnitude 1e-5."""
+    m = np.sqrt(_sqr_rows(v))
+    out = np.zeros_like(v)
+    ok = m > 1e-5
+    out[ok] = v[ok] / m[ok, None]
+    return out
+
+
+def _cross_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Row-wise ``Vec3.cross``, in the same operation order."""
+    return np.stack(
+        (
+            a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1],
+            a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2],
+            a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0],
+        ),
+        axis=-1,
+    )
+
+
 def _orient_polyline(pts_ob: np.ndarray, tilts: Optional[np.ndarray], cam) -> List[Quat]:
     """Compute per-point orientations matching Open Brush's brush convention.
 
@@ -194,60 +220,74 @@ def _orient_polyline(pts_ob: np.ndarray, tilts: Optional[np.ndarray], cam) -> Li
     ``m_Orient * Vec3.forward`` as the ribbon surface normal and cross it with
     the movement tangent to compute the ribbon's right/width vector.
     TubeBrush computes its own minimal-rotation frame from the movement tangent.
+
+    Tangents, view vectors and cross products are computed for all points at
+    once with the same float operations as ``math3d.Vec3``; only the sign
+    continuity scan and the quaternion construction run per point.
     """
-    n = len(pts_ob)
-    quats: List[Quat] = []
-    cam_pos = Vec3(float(cam.cam_pos_ob[0]), float(cam.cam_pos_ob[1]), float(cam.cam_pos_ob[2]))
+    pts = np.asarray(pts_ob, dtype=np.float64)
+    n = len(pts)
     cam_back = Vec3(float(cam.cam_back_ob[0]), float(cam.cam_back_ob[1]), float(cam.cam_back_ob[2]))
     if cam_back.sqr_magnitude < 1e-10:
         cam_back = Vec3.forward
     else:
         cam_back = cam_back.normalized
+    back = np.array([cam_back.x, cam_back.y, cam_back.z], dtype=np.float64)
 
-    prev_up: Optional[Vec3] = None
+    t_raw = np.empty_like(pts)
+    t_raw[0] = pts[1] - pts[0]
+    t_raw[n - 1] = pts[n - 1] - pts[n - 2]
+    if n > 2:
+        t_raw[1:-1] = pts[2:] - pts[:-2]
+    tangent = _normalize_rows(t_raw)
+    tangent[_sqr_rows(t_raw) < 1e-12] = (1.0, 0.0, 0.0)
+
+    if cam.is_ortho:
+        to_cam = np.broadcast_to(back, pts.shape).copy()
+    else:
+        cam_pos = np.array([float(v) for v in cam.cam_pos_ob[:3]], dtype=np.float64)
+        diff = cam_pos[None, :] - pts
+        to_cam = _normalize_rows(diff)
+        to_cam[_sqr_rows(diff) <= 1e-10] = back
+
+    up_raw = _cross_rows(to_cam, tangent)
+    small = (_sqr_rows(up_raw) < 1e-8).tolist()
+    up_n = _normalize_rows(up_raw).tolist()
+    tan_l = tangent.tolist()
+
+    # Sequential part: fallback axis for strokes parallel to the view ray, and
+    # keeping the ribbon's facing sign consistent along the stroke.
+    ups = []
+    prev = None
     for i in range(n):
-        if i == 0:
-            t_arr = pts_ob[1] - pts_ob[0]
-        elif i == n - 1:
-            t_arr = pts_ob[n - 1] - pts_ob[n - 2]
+        if small[i]:
+            tx, ty, tz = tan_l[i]
+            fx, fy, fz = prev if prev is not None else (0.0, 1.0, 0.0)
+            ux, uy, uz = fy * tz - fz * ty, fz * tx - fx * tz, fx * ty - fy * tx
+            if ux * ux + uy * uy + uz * uz < 1e-8:  # cross(Vec3.right, tangent)
+                ux, uy, uz = 0.0 * tz - 0.0 * ty, 0.0 * tx - 1.0 * tz, 1.0 * ty - 0.0 * tx
+            m = math.sqrt(ux * ux + uy * uy + uz * uz)
+            u = (ux / m, uy / m, uz / m) if m > 1e-5 else (0.0, 0.0, 0.0)
         else:
-            t_arr = pts_ob[i + 1] - pts_ob[i - 1]
-        tangent = Vec3(float(t_arr[0]), float(t_arr[1]), float(t_arr[2]))
-        if tangent.sqr_magnitude < 1e-12:
-            tangent = Vec3.right
-        else:
-            tangent = tangent.normalized
+            u = up_n[i]
+        if prev is not None and u[0] * prev[0] + u[1] * prev[1] + u[2] * prev[2] < -0.5:
+            u = (-u[0], -u[1], -u[2])
+        ups.append(u)
+        prev = u
 
-        p_vec = Vec3(float(pts_ob[i, 0]), float(pts_ob[i, 1]), float(pts_ob[i, 2]))
-        if cam.is_ortho:
-            to_cam = cam_back
-        else:
-            diff = cam_pos - p_vec
-            to_cam = diff.normalized if diff.sqr_magnitude > 1e-10 else cam_back
+    up = np.asarray(ups, dtype=np.float64).reshape(n, 3)
+    normal_raw = _cross_rows(tangent, up)
+    normal = _normalize_rows(normal_raw)
+    flat = _sqr_rows(normal_raw) <= 1e-8
+    normal[flat] = to_cam[flat]
 
-        # Ribbon width vector = cross(to_cam, tangent) (lies in view plane,
-        # perpendicular to stroke tangent).
-        up = Vec3.cross(to_cam, tangent)
-        if up.sqr_magnitude < 1e-8:
-            # Stroke is nearly parallel to the view ray: pick a stable fallback.
-            fallback = prev_up if prev_up is not None else Vec3.up
-            up = Vec3.cross(fallback, tangent)
-            if up.sqr_magnitude < 1e-8:
-                up = Vec3.cross(Vec3.right, tangent)
-        up = up.normalized
-        # Keep facing sign consistent along the stroke.
-        if prev_up is not None and Vec3.dot(up, prev_up) < -0.5:
-            up = -up
-        prev_up = up
-
-        # Ribbon surface normal orthogonal to tangent and width vector.
-        normal = Vec3.cross(tangent, up)
-        normal = normal.normalized if normal.sqr_magnitude > 1e-8 else to_cam
-        frame = Quat.look_rotation(normal, up)
-
-        if tilts is not None and abs(float(tilts[i])) > 1e-6:
-            tilt_deg = math.degrees(float(tilts[i]))
-            frame = Quat.angle_axis(tilt_deg, tangent) * frame
+    quats: List[Quat] = []
+    tilt_l = tilts.tolist() if tilts is not None else None
+    for i, ((nx, ny, nz), (ux, uy, uz)) in enumerate(zip(normal.tolist(), ups)):
+        frame = Quat.look_rotation(Vec3(nx, ny, nz), Vec3(ux, uy, uz))
+        if tilt_l is not None and abs(float(tilt_l[i])) > 1e-6:
+            tilt_deg = math.degrees(float(tilt_l[i]))
+            frame = Quat.angle_axis(tilt_deg, Vec3(*tan_l[i])) * frame
         quats.append(frame)
     return quats
 
@@ -497,8 +537,26 @@ def _vertex_normals_b(mesh_rec) -> np.ndarray:
     return np.where(norms > 1e-12, vn / np.maximum(norms, 1e-12), np.array([0.0, 0.0, 1.0]))
 
 
+@dataclass
+class _EdgeTopology:
+    """Unique contour-candidate edges in first-use order (see ``_contour_topology``)."""
+
+    u: np.ndarray
+    v: np.ndarray
+    counts: np.ndarray  # adjacent triangles per edge
+    t0: np.ndarray  # first adjacent triangle
+    t1: np.ndarray  # second adjacent triangle (meaningful when counts >= 2)
+    sharp: np.ndarray
+    dots: np.ndarray  # dot(fn[t0], fn[t1])
+    non_manifold: list  # (edge position, adjacent triangle indices) for counts > 2
+
+
 def _contour_topology(mesh_rec, allowed_mat_mask: np.ndarray):
-    """Camera-independent part of contour extraction: face normals and edge adjacency."""
+    """Camera-independent part of contour extraction: face normals and edge adjacency.
+
+    Unique undirected edges are listed in the order triangles first use them,
+    the order a dict filled while walking the triangles would give.
+    """
     V = mesh_rec.V
     tris = mesh_rec.tris
     p0 = V[tris[:, 0]]
@@ -510,26 +568,47 @@ def _contour_topology(mesh_rec, allowed_mat_mask: np.ndarray):
     fn = np.where(valid[:, None], fn / np.maximum(flen, 1e-12), np.array([0.0, 0.0, 1.0]))
     centers = (p0 + p1 + p2) * (1.0 / 3.0)
 
-    # Map undirected edge (min_v, max_v) -> list of adjacent triangle indices
-    edge_tris = {}
-    for ti in range(len(tris)):
-        if not valid[ti] or not allowed_mat_mask[ti]:
-            continue
-        a, b, c = int(tris[ti, 0]), int(tris[ti, 1]), int(tris[ti, 2])
-        for u, v in ((a, b), (b, c), (c, a)):
-            key = (u, v) if u < v else (v, u)
-            lst = edge_tris.get(key)
-            if lst is None:
-                edge_tris[key] = [ti]
-            else:
-                lst.append(ti)
+    used = np.flatnonzero(valid & np.asarray(allowed_mat_mask, dtype=bool))
+    if len(used) == 0:
+        e = np.empty(0, dtype=np.int64)
+        return fn, centers, _EdgeTopology(e, e, e, e, e, np.empty(0, bool), np.empty(0), [])
+    t = tris[used].astype(np.int64)
+    a = t.ravel()  # edges (a, b), (b, c), (c, a) of each triangle, in order
+    b = t[:, (1, 2, 0)].ravel()
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    tri_of = np.repeat(used, 3)
+    nv = max(1, len(V))
+    keys = lo * nv + hi
+    uniq, first, inverse, counts = np.unique(keys, return_index=True, return_inverse=True, return_counts=True)
+    occ = np.argsort(inverse.ravel(), kind="stable")  # occurrences grouped by edge, in order
+    starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+    t0 = tri_of[occ[starts]]
+    t1 = tri_of[occ[np.minimum(starts + 1, len(occ) - 1)]]
 
-    sharp_set = set()
-    if len(mesh_rec.edges):
-        for i in np.flatnonzero(mesh_rec.sharp_edges):
-            u, v = int(mesh_rec.edges[i, 0]), int(mesh_rec.edges[i, 1])
-            sharp_set.add((u, v) if u < v else (v, u))
-    return fn, centers, edge_tris, sharp_set
+    sharp = np.zeros(len(uniq), dtype=bool)
+    if len(mesh_rec.edges) and mesh_rec.sharp_edges.any():
+        se = mesh_rec.edges[mesh_rec.sharp_edges].astype(np.int64)
+        sharp = np.isin(uniq, np.minimum(se[:, 0], se[:, 1]) * nv + np.maximum(se[:, 0], se[:, 1]))
+
+    f0, f1 = fn[t0], fn[t1]
+    dots = f0[:, 0] * f1[:, 0] + f0[:, 1] * f1[:, 1] + f0[:, 2] * f1[:, 2]
+
+    order = np.argsort(first, kind="stable")
+    non_manifold = [
+        (pos, tri_of[occ[starts[e]:starts[e] + counts[e]]])
+        for pos, e in enumerate(order.tolist())
+        if counts[e] > 2
+    ]
+    return fn, centers, _EdgeTopology(
+        lo[first][order],
+        hi[first][order],
+        counts[order],
+        t0[order],
+        t1[order],
+        sharp[order],
+        dots[order],
+        non_manifold,
+    )
 
 
 def _extract_contour_edges(mesh_rec, cam, crease_angle_deg: float, allowed_mat_mask: np.ndarray, topo_key=None):
@@ -542,7 +621,9 @@ def _extract_contour_edges(mesh_rec, cam, crease_angle_deg: float, allowed_mat_m
         topo = _contour_topology(mesh_rec, allowed_mat_mask)
         if topo_key is not None:
             cache[topo_key] = topo
-    fn, centers, edge_tris, sharp_set = topo
+    fn, centers, edges = topo
+    if len(edges.u) == 0:
+        return []
 
     if cam.is_ortho:
         front = (fn @ cam.cam_back_b) > 0.0
@@ -551,95 +632,93 @@ def _extract_contour_edges(mesh_rec, cam, crease_angle_deg: float, allowed_mat_m
         front = (fn * to_cam).sum(axis=1) > 0.0
 
     crease_cos = math.cos(math.radians(float(crease_angle_deg)))
-    selected = []
-    for key, adj in edge_tris.items():
-        if len(adj) == 1:
-            selected.append(key)
-        elif len(adj) == 2:
-            t0, t1 = adj[0], adj[1]
-            f0, f1 = bool(front[t0]), bool(front[t1])
-            if f0 != f1:
-                selected.append(key)  # silhouette
-            elif f0 or f1:
-                if key in sharp_set:
-                    selected.append(key)
-                elif float(np.dot(fn[t0], fn[t1])) < crease_cos:
-                    selected.append(key)  # crease
-        else:
-            # Non-manifold: keep if any adjacent face is front-facing
-            if any(front[t] for t in adj):
-                selected.append(key)
-    return selected
+    f0 = front[edges.t0]
+    f1 = front[edges.t1]
+    selected = (edges.counts == 1) | (
+        (edges.counts == 2)
+        & (
+            (f0 != f1)  # silhouette
+            | (f0 & f1 & (edges.sharp | (edges.dots < crease_cos)))  # sharp / crease
+        )
+    )
+    for pos, adj in edges.non_manifold:
+        # Non-manifold: keep if any adjacent face is front-facing
+        selected[pos] = bool(front[adj].any())
+    return np.stack((edges.u[selected], edges.v[selected]), axis=1).tolist()
 
 
 def _chain_edges(edges: Sequence[Tuple[int, int]], V: np.ndarray, turn_cos: float = 0.5):
-    """Chain undirected edges into smooth vertex-index polylines."""
-    if not edges:
+    """Chain undirected edges into smooth vertex-index polylines.
+
+    From each end of a chain, continue along the unused edge that turns least,
+    while its direction stays within ``turn_cos`` of the previous edge's. Edge
+    directions are normalised once up front instead of at every step.
+    """
+    if len(edges) == 0:
         return []
+    E = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    d = V[E[:, 1]] - V[E[:, 0]]
+    ln = np.sqrt(_sqr_rows(d))
+    ok = ln > 1e-12
+    unit = d.copy()
+    unit[ok] = d[ok] / ln[ok, None]  # degenerate edges keep their raw vector
+    dirs = unit.tolist()  # direction u -> v; negated when walked v -> u
+    okl = ok.tolist()
+    el = E.tolist()
+
     adj = {}
-    for idx, (u, v) in enumerate(edges):
+    for idx, (u, v) in enumerate(el):
         if u == v:
             continue
         adj.setdefault(u, []).append((v, idx))
         adj.setdefault(v, []).append((u, idx))
 
-    used = [False] * len(edges)
+    used = [False] * len(el)
     chains: List[List[int]] = []
 
-    def _extend(chain: List[int], forward: bool):
+    def _direction(eidx: int, start: int):
+        x, y, z = dirs[eidx]
+        return (x, y, z) if el[eidx][0] == start else (-x, -y, -z)
+
+    def _extend(cur: int, prev: int, eidx: int) -> List[int]:
+        out = []
+        dpx, dpy, dpz = _direction(eidx, prev)
         while True:
-            cur = chain[-1] if forward else chain[0]
-            prev = chain[-2] if forward else chain[1]
-            d_prev = V[cur] - V[prev]
-            lp = float(np.linalg.norm(d_prev))
-            if lp > 1e-12:
-                d_prev = d_prev / lp
             best = None
             best_dot = turn_cos
-            for nxt, eidx in adj.get(cur, ()):
-                if used[eidx]:
+            for nxt, e in adj.get(cur, ()):
+                if used[e] or not okl[e]:
                     continue
-                d_nxt = V[nxt] - V[cur]
-                ln = float(np.linalg.norm(d_nxt))
-                if ln <= 1e-12:
-                    continue
-                d_nxt = d_nxt / ln
-                dot = float(np.dot(d_prev, d_nxt))
+                nx, ny, nz = _direction(e, cur)
+                dot = dpx * nx + dpy * ny + dpz * nz
                 if dot > best_dot:
                     best_dot = dot
-                    best = (nxt, eidx)
+                    best = (nxt, e, nx, ny, nz)
             if best is None:
-                break
-            nxt, eidx = best
-            used[eidx] = True
-            if forward:
-                chain.append(nxt)
-            else:
-                chain.insert(0, nxt)
+                return out
+            cur, e, dpx, dpy, dpz = best
+            used[e] = True
+            out.append(cur)
 
-    for idx, (u, v) in enumerate(edges):
+    for idx, (u, v) in enumerate(el):
         if used[idx] or u == v:
             continue
         used[idx] = True
-        chain = [u, v]
-        _extend(chain, True)
-        _extend(chain, False)
-        chains.append(chain)
+        forward = _extend(v, u, idx)
+        backward = _extend(u, v, idx)
+        backward.reverse()
+        chains.append(backward + [u, v] + forward)
     return chains
 
 
 def _edges_mode_chains(mesh_rec, mat_set) -> List[List[int]]:
     """Chain polygon edges touching the requested material(s); camera-independent."""
-    if len(mat_set) == len(mesh_rec.materials):
-        edges = [(int(u), int(v)) for u, v in mesh_rec.edges]
-    else:
+    edges = np.asarray(mesh_rec.edges)
+    if len(mat_set) != len(mesh_rec.materials):
         tri_mask = np.isin(mesh_rec.tri_mat, list(mat_set))
-        allowed_verts = set(int(v) for v in mesh_rec.tris[tri_mask].reshape(-1))
-        edges = [
-            (int(u), int(v))
-            for u, v in mesh_rec.edges
-            if int(u) in allowed_verts and int(v) in allowed_verts
-        ]
+        allowed = np.zeros(len(mesh_rec.V), dtype=bool)
+        allowed[mesh_rec.tris[tri_mask].reshape(-1)] = True
+        edges = edges[allowed[edges[:, 0]] & allowed[edges[:, 1]]]
     return _chain_edges(edges, mesh_rec.V)
 
 
@@ -752,60 +831,85 @@ def _signed_area_2d(p: np.ndarray) -> float:
     return 0.5 * float(np.sum(p[:, 0] * np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1) * p[:, 1]))
 
 
-def _point_in_tri_2d(pt, a, b, c) -> bool:
-    def sign(p1, p2, p3):
-        return (p1[0] - p3[0]) * (p2[1] - p3[1]) - (p2[0] - p3[0]) * (p1[1] - p3[1])
-    d1 = sign(pt, a, b)
-    d2 = sign(pt, b, c)
-    d3 = sign(pt, c, a)
-    has_neg = (d1 < -1e-10) or (d2 < -1e-10) or (d3 < -1e-10)
-    has_pos = (d1 > 1e-10) or (d2 > 1e-10) or (d3 > 1e-10)
-    return not (has_neg and has_pos)
-
-
 def _triangulate_polygon_3d(pts: np.ndarray) -> np.ndarray:
-    """Ear-clip a simple 3D polygon into (M, 3) triangle indices."""
+    """Ear-clip a simple 3D polygon into (M, 3) triangle indices.
+
+    Walks a linked ring of vertices. Only reflex (or collinear) vertices can lie
+    inside a candidate ear of a simple polygon, so only they are tested, all at
+    once with NumPy. Clipping an ear changes only its two neighbours' angles,
+    so only they are re-classified. Typical cost is
+    O(n * reflex) instead of the O(n^3) of rescanning every vertex per ear.
+    Self-intersecting or degenerate loops that run out of ears fall back to a
+    fan over the remaining vertices.
+    """
     n = len(pts)
     if n < 3:
         return np.empty((0, 3), dtype=np.int32)
     if n == 3:
         return np.array([[0, 1, 2]], dtype=np.int32)
     p2 = _project_to_plane(pts)
-    indices = list(range(n))
+    ring = np.arange(n)
     if _signed_area_2d(p2) < 0.0:
-        indices.reverse()
+        ring = ring[::-1].copy()
+    x = p2[ring, 0].astype(np.float64)
+    y = p2[ring, 1].astype(np.float64)
+    xl, yl = x.tolist(), y.tolist()
+    nxt = list(range(1, n)) + [0]
+    prv = [n - 1] + list(range(n - 1))
+    alive = np.ones(n, dtype=bool)
+
+    def cross(i: int) -> float:
+        a, c = prv[i], nxt[i]
+        return (xl[i] - xl[a]) * (yl[c] - yl[a]) - (yl[i] - yl[a]) * (xl[c] - xl[a])
+
+    reflex = np.array([cross(i) <= 1e-10 for i in range(n)], dtype=bool)
+
+    def is_ear(i: int) -> bool:
+        if cross(i) <= 1e-10:
+            return False
+        a, c = prv[i], nxt[i]
+        cand = reflex & alive
+        cand[a] = cand[i] = cand[c] = False
+        k = np.flatnonzero(cand)
+        if len(k) == 0:
+            return True
+        px, py = x[k], y[k]
+        ax, ay, bx, by, cx, cy = xl[a], yl[a], xl[i], yl[i], xl[c], yl[c]
+        # Same sign test as a point-in-triangle check with a 1e-10 tolerance;
+        # points on an edge count as inside.
+        d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
+        d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy)
+        d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay)
+        has_neg = (d1 < -1e-10) | (d2 < -1e-10) | (d3 < -1e-10)
+        has_pos = (d1 > 1e-10) | (d2 > 1e-10) | (d3 > 1e-10)
+        return not bool((~(has_neg & has_pos)).any())
+
     tris = []
-    guard = n * n + 10
-    while len(indices) > 3 and guard > 0:
-        guard -= 1
-        m = len(indices)
-        clipped = False
-        for i in range(m):
-            ia = indices[(i - 1) % m]
-            ib = indices[i]
-            ic = indices[(i + 1) % m]
-            a, b, c = p2[ia], p2[ib], p2[ic]
-            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-            if cross <= 1e-10:
-                continue
-            if any(
-                _point_in_tri_2d(p2[k], a, b, c)
-                for k in indices
-                if k not in (ia, ib, ic)
-            ):
-                continue
-            tris.append((ia, ib, ic))
-            indices.pop(i)
-            clipped = True
-            break
-        if not clipped:
-            # Fallback fan for self-intersecting / nearly degenerate loops
-            for i in range(1, len(indices) - 1):
-                tris.append((indices[0], indices[i], indices[i + 1]))
+    remaining = n
+    ear = 0
+    stop = prv[0]
+    while remaining > 3:
+        a, c = prv[ear], nxt[ear]
+        if is_ear(ear):
+            tris.append((ring[a], ring[ear], ring[c]))
+            nxt[a], prv[c] = c, a
+            alive[ear] = False
+            remaining -= 1
+            for j in (a, c):
+                reflex[j] = cross(j) <= 1e-10
+            ear = c
+            stop = a
+            continue
+        if ear == stop:
+            # No ear left: fan over the remaining loop (self-intersecting input).
+            rest = [int(ring[i]) for i in np.flatnonzero(alive)]
+            for i in range(1, len(rest) - 1):
+                tris.append((rest[0], rest[i], rest[i + 1]))
             return np.asarray(tris, dtype=np.int32)
-    if len(indices) == 3:
-        tris.append((indices[0], indices[1], indices[2]))
-    return np.asarray(tris, dtype=np.int32) if tris else np.empty((0, 3), dtype=np.int32)
+        ear = c
+    rest = [int(ring[i]) for i in np.flatnonzero(alive)]
+    tris.append((rest[0], rest[1], rest[2]))
+    return np.asarray(tris, dtype=np.int32)
 
 
 def _gp_fill_item(stroke, scene_scale: float) -> Optional[DrawItem]:

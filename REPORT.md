@@ -8,7 +8,7 @@ vertices, about 1.5 s under cProfile. `CONTOURS` mode on the same mesh took
 
 Suggestions, biggest win first.
 
-**Status:** 1, 2, 3 and 4 are implemented, with byte-identical stroke
+**Status:** all six items are implemented, with byte-identical stroke
 geometry and pixel-identical renders (opaque, additive and alpha brushes,
 transparent film, depth pass). The 20 headless Blender tests pass.
 
@@ -19,6 +19,24 @@ transparent film, depth pass). The 20 headless Blender tests pass.
 | `render_scene`, same scene, fresh stroke meshes | ~915 ms | 10–80 ms |
 | Draw calls for that scene | 265 | 4 |
 | 4K sRGB decode, opaque / transparent | 318 / 490 ms | 102 / 149 ms |
+| Edge chaining, 65k-triangle sphere (EDGES) | 1.06 s | 0.16 s |
+| Contour extraction, same mesh (CONTOURS) | 0.12 s | 0.03 s |
+| Ribbon orientation, same mesh (EDGES) | 0.58 s | 0.44 s |
+| GP fill triangulation, 400 / 1,500 points | 148 ms / 2.1 s | 6 / 26 ms |
+
+Item 5's NumPy code repeats `math3d.Vec3`'s float operations in the same
+order, so stroke geometry stays byte-identical. That was checked against the
+old code on perspective and ortho cameras, with sharp, multi-material and
+non-manifold meshes, tilted curves and strokes pointing at the camera.
+Orientation gains least because the per-point `Quat.look_rotation` call
+(vendored) remains. Item 6's triangulator gives the same triangle count and
+total area as the old one on simple polygons (noisy circles, stars, a comb,
+collinear and duplicate points, non-planar loops) and falls back to the same
+fan on self-intersecting loops.
+
+What remains: at 65k triangles in EDGES mode, ~95% of stroke time (15.5 s of
+16.2 s) is `Stroke.Recreate` in the vendored `openbrush/` stroke generator.
+That is the next target, and it belongs upstream.
 
 Incremental recapture matches a fresh capture for moves, mesh edits, modifier
 dependencies, instances, material edits and visibility changes.
