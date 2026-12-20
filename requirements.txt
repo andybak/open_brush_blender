@@ -1,0 +1,4 @@
+wgpu>=0.19
+cffi>=1.15.0
+pycparser
+rubicon-objc>=0.4.1; sys_platform == "darwin"

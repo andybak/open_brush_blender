@@ -1,0 +1,424 @@
+"""Comprehensive headless Blender tests for Open Brush Render Engine.
+
+    PYTHONPATH=/Users/nick/.local/lib/python3.13/site-packages \\
+      /Applications/blender-5.3/Blender.app/Contents/MacOS/Blender \\
+      -b --factory-startup --python-use-system-env --python-exit-code 1 \\
+      -P tests/test_render.py
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import bpy
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scene as T  # noqa: E402
+
+addon = T.load_addon()
+TMP = tempfile.mkdtemp(prefix="openbrush_blender_")
+GPU = addon.renderer.has_wgpu()
+print("wgpu available:", GPU, "| brushes:", len(addon.properties.BRUSH_ITEMS), "| shaders:", len(addon.properties.SHADER_ITEMS))
+
+
+def small(**settings):
+    sc = T.build(320, 180)
+    st = sc.openbrush
+    for k, v in settings.items():
+        setattr(st, k, v)
+    return sc
+
+
+def render(name="out", fmt='OPEN_EXR', depth='32', **kw):
+    sc = bpy.context.scene
+    s = sc.render.image_settings
+    s.file_format = fmt
+    s.color_mode = 'RGBA'
+    s.color_depth = depth
+    sc.render.filepath = os.path.join(TMP, name)
+    bpy.ops.render.render(write_still=True, **kw)
+    path = sc.render.filepath + sc.render.file_extension
+    return load(path)
+
+
+def load(path: str) -> np.ndarray:
+    img = bpy.data.images.load(path, check_existing=False)
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    bpy.data.images.remove(img)
+    return px.reshape(h, w, 4)
+
+
+def bg_color() -> np.ndarray:
+    return np.array(bpy.context.scene.openbrush.background_color, dtype=np.float32)
+
+
+def empty_scene(width=256, height=160, location=(0.0, -5.0, 0.0), rotation=(math.pi / 2, 0.0, 0.0)):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    if not hasattr(bpy.types.Scene, "openbrush"):
+        T.load_addon()
+    sc = bpy.context.scene
+    bpy.ops.object.camera_add(location=location, rotation=rotation)
+    sc.camera = bpy.context.active_object
+    sc.camera.data.lens = 35
+    sc.render.engine = 'OPENBRUSH'
+    sc.render.resolution_x = width
+    sc.render.resolution_y = height
+    sc.render.resolution_percentage = 100
+    sc.openbrush.background_color = (0.0, 0.0, 0.0)
+    bpy.ops.openbrush.standard_view()
+    return sc
+
+
+@unittest.skipUnless(GPU, "requires wgpu")
+class RenderEngineTest(unittest.TestCase):
+    def assertBg(self, px, tol=0.02, msg=None):
+        self.assertLess(float(np.abs(np.asarray(px)[..., :3] - bg_color()).max()), tol, msg)
+
+    def test_basic(self):
+        small()
+        a = render()
+        self.assertEqual(a.shape, (180, 320, 4))
+        self.assertTrue(np.isfinite(a).all())
+        self.assertBg(a[-3, 3])  # top-left sky
+        self.assertGreater(float(np.abs(a[15, 160, :3] - bg_color()).max()), 0.03)  # ground bottom
+        self.assertTrue((a[..., 3] > 0.999).all())
+
+    def test_deterministic_and_seed(self):
+        sc = small(curve_brush="Splatter", mesh_surface='NONE', mesh_strokes='NONE', use_gpencil=False)
+        for ob in list(sc.objects):
+            if ob.type == 'MESH':
+                bpy.data.objects.remove(ob)
+        for m in bpy.data.materials:
+            m.openbrush.brush = 'SCENE'
+        sc.openbrush.curve_default_radius = 0.08
+        sc.openbrush.seed = 1
+        a = render("det_a")
+        b = render("det_b")
+        np.testing.assert_array_equal(a, b)
+        sc.openbrush.seed = 42
+        c = render("det_c")
+        self.assertGreater(float(np.abs(c - a).mean()), 1e-4)
+
+    def test_resolution_percentage_and_odd_sizes(self):
+        sc = small()
+        sc.render.resolution_percentage = 50
+        self.assertEqual(render("half").shape, (90, 160, 4))
+        sc.render.resolution_percentage = 100
+        sc.render.resolution_x, sc.render.resolution_y = 211, 97
+        self.assertEqual(render("odd").shape, (97, 211, 4))
+        sc.render.pixel_aspect_x = 2.0
+        self.assertEqual(render("aspect").shape, (97, 211, 4))
+
+    def test_border(self):
+        sc = small()
+        sc.render.use_border = True
+        sc.render.border_min_x, sc.render.border_max_x = 0.25, 0.75
+        sc.render.border_min_y, sc.render.border_max_y = 0.2, 0.8
+        sc.render.use_crop_to_border = True
+        a = render("border_crop")
+        self.assertEqual(a.shape, (108, 160, 4))
+        self.assertTrue(np.isfinite(a).all())
+        sc.render.use_crop_to_border = False
+        b = render("border_full")
+        self.assertEqual(b.shape, (180, 320, 4))
+        self.assertTrue(np.isfinite(b).all())
+
+    def test_transparent(self):
+        sc = small()
+        sc.render.film_transparent = True
+        a = render("trans")
+        self.assertLess(float(a[-3, 3, 3]), 0.01)
+        self.assertLess(float(a[-3, 3, :3].max()), 0.01)
+        self.assertGreater(float(a[15, 160, 3]), 0.9)
+        self.assertTrue((a[..., :3] <= a[..., 3:4] + 1e-3).all())
+        self.assertTrue((a >= -1e-4).all())
+
+    def test_depth_pass(self):
+        sc = empty_scene(width=160, height=120, location=(0.0, -5.0, 0.0))
+        bpy.ops.mesh.primitive_plane_add(size=2.0, location=(0.0, 0.0, 0.0), rotation=(math.pi / 2, 0.0, 0.0))
+        sc.view_layers[0].use_pass_z = True
+        sc.openbrush.mesh_surface = 'SHADER'
+        sc.openbrush.mesh_strokes = 'NONE'
+
+        dg = bpy.context.evaluated_depsgraph_get()
+        st = addon.engine.frame_settings(sc)
+        cap = addon.scene_graph.capture_scene(dg, st)
+        cam = addon.scene_graph.render_camera(sc, dg, sc.camera, 160, 120, st.scene_scale)
+        rgba, depth = addon.renderer.render_frame(cap, cam, st, 160, 120, want_depth=True)
+        self.assertIsNotNone(depth)
+        self.assertEqual(depth.shape, (120, 160, 1))
+        # Center hits plane at distance 5.0m; top-left corner is background (1e10)
+        self.assertAlmostEqual(float(depth[60, 80, 0]), 5.0, delta=0.05)
+        self.assertGreater(float(depth[-2, 2, 0]), 1e9)
+        self.assertTrue(np.isfinite(rgba).all())
+
+        # Also verify render operator registers Depth pass cleanly
+        res = render("depth_op")
+        self.assertEqual(res.shape, (120, 160, 4))
+
+    def test_ortho_and_camera_shift(self):
+        sc = small()
+        sc.camera.data.type = 'ORTHO'
+        sc.camera.data.ortho_scale = 8.0
+        a = render("ortho")
+        self.assertEqual(a.shape, (180, 320, 4))
+        self.assertGreater(float(np.abs(a[..., :3] - bg_color()).max()), 0.05)
+
+        sc.camera.data.type = 'PERSP'
+        sc.camera.data.shift_x = 0.25
+        sc.camera.data.shift_y = -0.1
+        b = render("shift")
+        self.assertEqual(b.shape, (180, 320, 4))
+        self.assertTrue(np.isfinite(b).all())
+
+    def test_mesh_occlude_hides_stroke_behind(self):
+        sc = empty_scene(width=160, height=120, location=(0.0, -6.0, 0.0))
+        # Stroke running horizontally behind the occluder at y = +1.0
+        cmat = T.material("BrightRed", (1.0, 0.0, 0.0))
+        T.add_curve(
+            "BackLine",
+            [(-3.0, 1.0, 0.0), (0.0, 1.0, 0.0), (3.0, 1.0, 0.0)],
+            mat=cmat,
+        )
+        sc.openbrush.curve_default_radius = 0.12
+        sc.openbrush.mesh_strokes = 'NONE'
+        sc.openbrush.mesh_surface = 'OCCLUDE'
+
+        # Occluder plane in center at y = -1.0
+        bpy.ops.mesh.primitive_plane_add(size=2.0, location=(0.0, -1.0, 0.0), rotation=(math.pi / 2, 0.0, 0.0))
+        img = render("occlude")
+        # Center is occluded -> matches black background
+        self.assertLess(float(img[60, 80, 0]), 0.02)
+        # Left side (x=-2.5) is unoccluded -> red stroke visible
+        self.assertGreater(float(img[60, 10:50, 0].max()), 0.4)
+
+    def test_mesh_stroke_modes(self):
+        sc = empty_scene(width=160, height=120, location=(3.5, -3.5, 2.5), rotation=(1.05, 0.0, 0.78))
+        bpy.ops.mesh.primitive_cube_add(size=1.8, location=(0.0, 0.0, 0.0))
+        mat = T.material("CubeMat", (0.2, 0.5, 0.8))
+        bpy.context.active_object.data.materials.append(mat)
+        sc.openbrush.mesh_surface = 'NONE'
+        sc.openbrush.mesh_stroke_size = 0.08
+
+        sc.openbrush.mesh_strokes = 'CONTOURS'
+        a = render("contours")
+        sc.openbrush.mesh_strokes = 'EDGES'
+        b = render("edges")
+        sc.openbrush.mesh_strokes = 'NONE'
+        c = render("no_strokes")
+
+        self.assertGreater(float(a[..., :3].max()), 0.3)
+        self.assertGreater(float(b[..., :3].max()), 0.3)
+        self.assertGreater(float(a[..., :3].mean()), 0.003)
+        self.assertGreater(float(b[..., :3].mean()), 0.003)
+        self.assertLess(float(c[..., :3].max()), 0.01)
+
+    def test_curve_types_and_tilt(self):
+        sc = empty_scene(width=180, height=120, location=(0.0, -6.0, 0.0))
+        mat = T.material("Green", (0.1, 0.9, 0.3))
+        T.add_curve("Poly", [(-2.0, 0.0, 1.0, 0.5, 0.0), (0.0, 0.0, 1.2, 1.5, 0.5), (2.0, 0.0, 1.0, 0.8, 1.0)], mat, 'POLY')
+        T.add_curve("Bezier", [(-2.0, 0.0, 0.0, 1.0, 0.0), (0.0, 0.5, 0.3, 1.8, 0.3), (2.0, 0.0, 0.0, 1.0, 0.0)], mat, 'BEZIER')
+        T.add_curve("Nurbs", [(-2.0, 0.0, -1.0, 1.0, 0.0), (-0.6, 0.4, -1.2, 1.5, 0.0), (0.6, -0.4, -1.0, 1.5, 0.0), (2.0, 0.0, -1.0, 1.0, 0.0)], mat, 'NURBS', cyclic=False)
+        sc.openbrush.curve_default_radius = 0.07
+        img = render("curves")
+        self.assertGreater(float((img[..., 1] > 0.2).mean()), 0.02)
+
+    @unittest.skipUnless(hasattr(bpy.data, "grease_pencils") and bpy.app.version >= (4, 3, 0), "requires GREASEPENCIL v3")
+    def test_grease_pencil_v3_and_fill(self):
+        sc = empty_scene(width=180, height=120, location=(0.0, -6.0, 0.0))
+        pts = [(-1.5, 0.0, -1.0), (1.5, 0.0, -1.0), (1.5, 0.0, 1.0), (-1.5, 0.0, 1.0)]
+        gp = T.add_gpencil_v3("GPSq", pts, color=(0.0, 0.8, 1.0, 1.0), fill_color=(1.0, 0.6, 0.0, 1.0), cyclic=True, radius=0.06)
+        sc.openbrush.gp_fills = True
+        img = render("gp_fill")
+        # Interior should show fill color
+        self.assertGreater(float(img[60, 90, 0]), 0.3)
+        # Layer opacity should remain intact after suppress() on original
+        self.assertGreater(gp.data.layers[0].opacity, 0.9)
+
+    def test_brush_diversity_sweep(self):
+        brushes = [
+            "Ink",
+            "Flat",
+            "DoubleTaperedFlat",
+            "ThickPaint",
+            "Toon",
+            "Splatter",
+            "Embers",
+            "Electricity",
+            "Rainbow",
+            "Fire",
+        ]
+        available = {k for k, _, _ in addon.properties.BRUSH_ITEMS}
+        sc = empty_scene(width=160, height=120, location=(0.0, -5.0, 0.0))
+        mat = T.material("StrokeCol", (0.3, 0.6, 1.0))
+        pts = [
+            (math.cos(i * 2.0 * math.pi / 24) * 1.3, 0.0, math.sin(i * 2.0 * math.pi / 24) * 1.3)
+            for i in range(24)
+        ]
+        T.add_curve("Circle", pts, mat=mat, curve_type='POLY', cyclic=True)
+        sc.openbrush.curve_default_radius = 0.09
+        tested = 0
+        for name in brushes:
+            if name not in available:
+                continue
+            sc.openbrush.curve_brush = name
+            img = render(f"brush_{name}")
+            self.assertTrue(np.isfinite(img).all(), name)
+            self.assertGreater(float(img[..., :3].max()), 0.05, f"Blank render for brush {name}")
+            tested += 1
+        self.assertGreaterEqual(tested, 6)
+
+    def test_animation_time(self):
+        sc = empty_scene(width=160, height=120, location=(0.0, -5.0, 0.0))
+        available = {k for k, _, _ in addon.properties.BRUSH_ITEMS}
+        brush = "Fire" if "Fire" in available else "Rainbow"
+        mat = T.material("AnimMat", (1.0, 0.5, 0.1))
+        T.add_curve("Line", [(-1.8, 0.0, 0.0), (0.0, 0.2, 0.2), (1.8, 0.0, 0.0)], mat=mat)
+        sc.openbrush.curve_brush = brush
+        sc.openbrush.curve_default_radius = 0.18
+        # Fire has _Scroll1=20.0 (wraps on integer 1/20s multiples), so sample frame 8
+        sc.frame_set(1)
+        a = render("anim_1")
+        sc.frame_set(8)
+        b = render("anim_8")
+        self.assertGreater(float(np.abs(b - a).mean()), 1e-4)
+
+    def test_material_overrides(self):
+        sc = empty_scene(width=160, height=120, location=(0.0, -5.0, 0.0))
+        mat = T.material("BaseGreen", (0.0, 1.0, 0.0))
+        mat.openbrush.use_color = True
+        mat.openbrush.color = (1.0, 0.0, 0.0)
+        mat.openbrush.brush = "Flat"
+        mat.openbrush.size_scale = 2.0
+        T.add_curve("Overridden", [(-1.5, 0.0, 0.0), (1.5, 0.0, 0.0)], mat=mat)
+        sc.openbrush.curve_default_radius = 0.08
+        img = render("mat_override")
+        self.assertGreater(float(img[..., 0].max()), 0.5)
+        self.assertLess(float(img[60, 80, 1]), 0.15)
+
+    def test_supersampling(self):
+        sc = small(supersample=2)
+        img = render("ss2")
+        self.assertEqual(img.shape, (180, 320, 4))
+        self.assertTrue(np.isfinite(img).all())
+
+    def test_visibility_and_instances(self):
+        sc = small()
+        meshes = [o for o in sc.objects if o.type == 'MESH']
+        for ob in sc.objects:
+            ob.hide_render = True
+        self.assertBg(render("all_hidden").mean(axis=(0, 1)), tol=0.02)
+        for ob in meshes:
+            ob.hide_render = False
+            ob.hide_viewport = True  # must still render
+        self.assertGreater(float(np.abs(render("vp_hidden")[15, 160, :3] - bg_color()).max()), 0.03)
+        for ob in meshes:
+            ob.hide_viewport = False
+            ob.visible_camera = False
+        self.assertBg(render("no_cam_vis").mean(axis=(0, 1)), tol=0.02)
+
+        # Collection instance test
+        for ob in meshes:
+            ob.visible_camera = True
+        col = bpy.data.collections.new("Src")
+        for ob in meshes:
+            col.objects.link(ob)
+            sc.collection.objects.unlink(ob)
+        empty = bpy.data.objects.new("Inst", None)
+        empty.instance_type = 'COLLECTION'
+        empty.instance_collection = col
+        sc.collection.objects.link(empty)
+        self.assertGreater(float(np.abs(render("inst")[15, 160, :3] - bg_color()).max()), 0.03)
+
+    def test_thread_safety(self):
+        sc = small()
+        dg = bpy.context.evaluated_depsgraph_get()
+        st = addon.engine.frame_settings(sc)
+        cap = addon.scene_graph.capture_scene(dg, st)
+        cam = addon.scene_graph.render_camera(sc, dg, sc.camera, 160, 90, st.scene_scale)
+        results, errors = [], []
+
+        def worker():
+            try:
+                rgba, _ = addon.renderer.render_frame(cap, cam, st, 160, 90)
+                results.append(rgba)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(120)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
+        for arr in results[1:]:
+            np.testing.assert_array_equal(arr, results[0])
+
+    def test_bake_strokes_operator(self):
+        sc = empty_scene()
+        mat = T.material("BakeMat", (0.2, 0.8, 0.4))
+        curve = T.add_curve("ToBake", [(-1.0, 0.0, 0.0), (0.0, 0.5, 0.5), (1.0, 0.0, 0.0)], mat=mat)
+        bpy.ops.object.select_all(action='DESELECT')
+        curve.select_set(True)
+        bpy.context.view_layer.objects.active = curve
+        res = bpy.ops.openbrush.bake_strokes()
+        self.assertEqual(res, {'FINISHED'})
+        baked = bpy.context.active_object
+        self.assertEqual(baked.type, 'MESH')
+        self.assertGreater(len(baked.data.vertices), 0)
+        self.assertGreater(len(baked.data.polygons), 0)
+        self.assertIn("Col", baked.data.color_attributes)
+        self.assertIn("UVMap", baked.data.uv_layers)
+
+
+class PNGAndPreferencesTest(unittest.TestCase):
+    def test_png_loader_all_vendored_textures(self):
+        tex_dir = Path(T.ROOT) / "openbrush" / "data" / "textures"
+        pngs = sorted(tex_dir.glob("*.png"))
+        self.assertGreater(len(pngs), 80)
+        for p in pngs:
+            arr = addon.png_loader.load_png_rgba(p)
+            self.assertEqual(arr.ndim, 3, p.name)
+            self.assertEqual(arr.shape[2], 4, p.name)
+            self.assertEqual(arr.dtype, np.uint8, p.name)
+            self.assertGreater(arr.shape[0], 0, p.name)
+            self.assertGreater(arr.shape[1], 0, p.name)
+
+    def test_preferences_and_install_gpu_operator(self):
+        self.assertEqual(addon.ui.OpenBrushPreferences.bl_idname, addon.__name__)
+        self.assertTrue(addon.ui.OpenBrushPreferences.is_registered)
+        self.assertTrue(hasattr(bpy.ops.openbrush, "install_gpu"))
+        target = os.path.join(TMP, "fake_gpu_modules")
+        os.makedirs(target, exist_ok=True)
+        fake = subprocess.CompletedProcess(args=[], returncode=0, stdout="ok", stderr="")
+        with mock.patch.object(addon.ui, "_modules_dir", return_value=target), \
+             mock.patch.object(addon.ui.subprocess, "run", return_value=fake) as mrun:
+            res = bpy.ops.openbrush.install_gpu()
+        self.assertEqual(res, {'FINISHED'})
+        cmd = mrun.call_args.args[0]
+        self.assertIn("--no-deps", cmd)
+        self.assertEqual(cmd[cmd.index("--target") + 1], target)
+        for pkg in addon.ui.GPU_PACKAGES:
+            self.assertIn(pkg, cmd)
+        if target in sys.path:
+            sys.path.remove(target)
+
+
+if __name__ == "__main__":
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    result = unittest.main(argv=["test_render"] + argv, exit=False, verbosity=2).result
+    addon.renderer.shutdown()
+    if not result.wasSuccessful():
+        raise SystemExit(1)
