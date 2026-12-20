@@ -14,7 +14,6 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from .openbrush.brushes import STROKE_BRUSH_CLASSES
-from .openbrush.brushes.master_brush import MasterBrush
 from .openbrush.canvas import Canvas, Pointer
 from .openbrush.catalog import BrushCatalog, BrushDescriptor
 from .openbrush.geometry_pool import MeshData, Semantic, TexcoordInfo, VertexLayout
@@ -75,41 +74,6 @@ def _record_cache(rec) -> dict:
     if cache is None:
         cache = rec._ob_cache = {}
     return cache
-
-
-# ======================================================================================
-# MasterBrush scratch-buffer template
-# ======================================================================================
-
-def _install_master_brush_template() -> None:
-    """Build MasterBrush's 6000-vertex scratch lists once and copy them per stroke.
-
-    The vendored ``MasterBrush.__init__`` allocates ~42k Python objects for every
-    stroke chunk (~4 ms). Brushes only ever replace list elements, never mutate
-    the vectors in place, so a shallow copy of a prebuilt instance is equivalent
-    and ~30x faster. Done here rather than in ``openbrush/`` because
-    ``tools/sync_upstream.py`` overwrites the vendored package.
-    """
-    if getattr(MasterBrush, "_openbrush_blender_template", False):
-        return
-    original_init = MasterBrush.__init__
-    template = {}
-
-    def __init__(self):
-        if not template:
-            proto = MasterBrush.__new__(MasterBrush)
-            original_init(proto)
-            template.update(proto.__dict__)
-        for key, value in template.items():
-            if isinstance(value, (list, dict, set)):
-                value = value.copy()
-            setattr(self, key, value)
-
-    MasterBrush.__init__ = __init__
-    MasterBrush._openbrush_blender_template = True
-
-
-_install_master_brush_template()
 
 
 def _stable_seed(*parts) -> int:

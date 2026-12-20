@@ -84,8 +84,10 @@ scene-linear premultiplied RGBA + optional Depth (meters) -> engine.py
 
 - `QuadStripBrush` uses a fixed 1000-quad `MasterBrush` scratch buffer, so
   polylines longer than `MAX_CHUNK_PTS = 250` are split into overlapping chunks.
-  `strokes.py` replaces `MasterBrush.__init__` with a copy of a prebuilt
-  template (outside `openbrush/`, so `tools/sync_upstream.py` keeps it).
+  Upstream copies its lists from a prebuilt template, and tracks vertex
+  writes so UV/tangent passes skip unchanged quads (see the upstream
+  ARCHITECTURE.md); fixes to `openbrush/` belong upstream, then
+  `tools/sync_upstream.py`.
 - `Brush/Special/Intersection` (Unity geometry shader) resolves to
   `Fallback.wgsl`.
 - No cast shadows, volumes, or motion blur.

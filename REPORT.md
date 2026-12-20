@@ -34,9 +34,39 @@ total area as the old one on simple polygons (noisy circles, stars, a comb,
 collinear and duplicate points, non-planar loops) and falls back to the same
 fan on self-intersecting loops.
 
-What remains: at 65k triangles in EDGES mode, ~95% of stroke time (15.5 s of
-16.2 s) is `Stroke.Recreate` in the vendored `openbrush/` stroke generator.
-That is the next target, and it belongs upstream.
+## Upstream: `Stroke.Recreate` (open-brush-stroke-gen-py)
+
+At 65k triangles in EDGES mode, ~95% of stroke time was `Stroke.Recreate`.
+Fixed upstream and synced back with `tools/sync_upstream.py`:
+
+- **Quadratic UV passes.** Unity's `UpdateUVs` reprocesses every quad from the
+  segment start on each new point. `MasterBrush.m_Vertices` is now a
+  `WriteTrackedList` recording the lowest index written, and
+  `QuadStripBrushStretchUV` (Ink and 21 others) and `QuadStripUnitizedUVBrush`
+  (Wireframe) resume at the first quad whose inputs changed.
+- **`MasterBrush` template** moved upstream (the add-on wrapper is removed).
+- **Convex hull** distance tests run in NumPy for large inputs, plain Python
+  for small ones (ConcaveHull builds 250 hulls of 10 points per chunk).
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| Stroke building, 65k-triangle mesh, EDGES (Ink) | 15.96 s | 6.99 s |
+| QuadStripBrushStretchUV class, per 250-point chunk | 45 ms | 19 ms |
+| Wireframe, per 250-point chunk | 258 ms | 23 ms |
+| Hull brushes, per 250-point chunk | 121 ms | 44 ms |
+
+All 100 stroke brushes produce byte-identical meshes (vertices, triangles,
+normals, colors, tangents, UVs) on three test paths, with back faces as
+shipped, forced on and forced off. Upstream has a new
+`tests/test_performance_invariants.py` that compares every QuadStrip brush
+against a forced full recompute and the two hull paths against each other; a
+planted off-by-one fails 44 of its cases. Renders in the add-on are
+pixel-identical.
+
+What remains is general Python overhead in the brush code (`Vec3` allocation
+and arithmetic, `AppendLeadingQuad`, `_fuse_quads`), not an algorithmic issue.
+Particle (~87 ms), Spray (~50 ms) and Tube (~24 ms) brushes are now the
+slowest per chunk.
 
 Incremental recapture matches a fresh capture for moves, mesh edits, modifier
 dependencies, instances, material edits and visibility changes.

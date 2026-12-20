@@ -10,13 +10,13 @@ from types import SimpleNamespace
 import bpy
 import gpu
 import numpy as np
+from bpy.app.handlers import persistent
 from gpu_extras.presets import draw_texture_2d
 
 from . import renderer as renderer_mod
 from . import scene_graph
 
 VIEWPORT_DELAY = 0.2  # seconds the viewport must hold still before rendering
-GP_OVERLAY_INIT = "openbrush_gp_overlay_init"  # screen ID property: area indices already set up
 
 
 class Cancelled(Exception):
@@ -154,7 +154,6 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
         view = self._viewport()
         scene = depsgraph.scene
         region, rv3d = context.region, context.region_data
-        _default_gp_overlay_off(context.space_data)
         key = (
             region.width,
             region.height,
@@ -211,45 +210,6 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
             return None
 
         bpy.app.timers.register(tick, first_interval=0.1)
-
-
-_gp_overlay_seen = set()
-
-
-def _default_gp_overlay_off(space) -> None:
-    """Hide Blender's own Grease Pencil drawing in a 3D view the first time it renders with Open Brush.
-
-    ``show_object_viewport_grease_pencil`` is Blender's setting and defaults to
-    on, which makes the engine skip Grease Pencil so strokes are not drawn
-    twice. Each view is switched off once, so the user's later choice in the
-    Grease Pencil panel sticks. Draw callbacks should not write UI state, so the
-    change runs from a timer.
-    """
-    if not hasattr(space, "show_object_viewport_grease_pencil"):
-        return
-    ptr = space.as_pointer()
-    if ptr in _gp_overlay_seen:
-        return
-    _gp_overlay_seen.add(ptr)
-    bpy.app.timers.register(lambda: _apply_gp_overlay_default(ptr), first_interval=0.0)
-
-
-def _apply_gp_overlay_default(ptr: int):
-    """Timer: find the 3D view by pointer (it may have been closed) and switch its overlay off once."""
-    for window in bpy.context.window_manager.windows:
-        screen = window.screen
-        for index, area in enumerate(screen.areas):
-            for space in area.spaces:
-                if space.as_pointer() != ptr:
-                    continue
-                # Recorded on the screen so a saved file keeps the user's choice.
-                done = [int(i) for i in screen.get(GP_OVERLAY_INIT, [])]
-                if index not in done:
-                    space.show_object_viewport_grease_pencil = False
-                    screen[GP_OVERLAY_INIT] = done + [index]
-                    area.tag_redraw()
-                return None
-    return None
 
 
 class _Viewport:
@@ -361,10 +321,47 @@ def _texture(pixels: np.ndarray):
     return gpu.types.GPUTexture((w, h), format='RGBA16F', data=gpu.types.Buffer('FLOAT', len(data), data))
 
 
+# Screen ID property left by an earlier version that switched Blender's Grease
+# Pencil drawing off in 3D views (list of area indices it changed).
+LEGACY_GP_OVERLAY_MARK = "openbrush_gp_overlay_init"
+
+
+@persistent
+def restore_gp_overlay(_dummy=None):
+    """Switch Blender's Grease Pencil drawing back on where an earlier version turned it off.
+
+    Only areas listed in the leftover screen marker are changed, and the
+    marker is then removed, so this runs once per file and leaves every other
+    view as the user set it.
+    """
+    for screen in bpy.data.screens:
+        marked = screen.get(LEGACY_GP_OVERLAY_MARK)
+        if marked is None:
+            continue
+        indices = {int(i) for i in marked}
+        for index, area in enumerate(screen.areas):
+            if index not in indices or area.type != 'VIEW_3D':
+                continue
+            for space in area.spaces:
+                if space.type == 'VIEW_3D' and hasattr(space, "show_object_viewport_grease_pencil"):
+                    space.show_object_viewport_grease_pencil = True
+            area.tag_redraw()
+        del screen[LEGACY_GP_OVERLAY_MARK]
+    return None
+
+
 def register():
     bpy.utils.register_class(OpenBrushRenderEngine)
+    bpy.app.handlers.load_post.append(restore_gp_overlay)
+    # Also fix up the file that is already open; bpy.data may be restricted
+    # while add-ons register, so defer to a timer.
+    bpy.app.timers.register(restore_gp_overlay, first_interval=0.0)
 
 
 def unregister():
+    if restore_gp_overlay in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(restore_gp_overlay)
+    if bpy.app.timers.is_registered(restore_gp_overlay):
+        bpy.app.timers.unregister(restore_gp_overlay)
     bpy.utils.unregister_class(OpenBrushRenderEngine)
     renderer_mod.shutdown()
