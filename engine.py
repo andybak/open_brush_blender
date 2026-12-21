@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import threading
 import time
 import traceback
@@ -17,10 +18,283 @@ from . import renderer as renderer_mod
 from . import scene_graph
 
 VIEWPORT_DELAY = 0.2  # seconds the viewport must hold still before rendering
+SUSPENDED_POLL_INTERVAL = 0.05  # seconds between checks while dropped to Material Preview
 
 _MSGBUS_OWNER = object()
 _draw_handler = None
 _syncing_gp = False
+_viewports: dict[int, "_Viewport"] = {}
+_engine_tokens = itertools.count(1)
+_monitor_active = False
+
+
+def _is_scene_only_update(update) -> bool:
+    id_ = update.id
+    if getattr(id_, "id_type", None) == 'SCENE':
+        return True
+    scene_cls = getattr(bpy.types, "Scene", None)
+    return scene_cls is not None and isinstance(id_, scene_cls)
+
+
+def _viewport_id(context) -> int | None:
+    if context is None:
+        return None
+    rv3d = getattr(context, "region_data", None)
+    if rv3d is not None:
+        return rv3d.as_pointer()
+    space = getattr(context, "space_data", None)
+    if space is not None:
+        r3d = getattr(space, "region_3d", None)
+        if r3d is not None:
+            return r3d.as_pointer()
+        return space.as_pointer()
+    return None
+
+
+def is_viewport_suspended(space) -> bool:
+    """True when the given SpaceView3D is temporarily dropped to Material Preview."""
+    if space is None:
+        return False
+    space_ptr = space.as_pointer()
+    return any((v.suspended or v.pending_drop) and v.space_ptr == space_ptr for v in _viewports.values())
+
+
+def _can_use_material_preview(space, scene) -> bool:
+    return bool(
+        space is not None
+        and not getattr(space, "region_quadviews", None)
+        and scene.openbrush.viewport_material_preview
+        and renderer_mod.has_wgpu()
+    )
+
+
+def _viewport_use_gp(view_layer, space, st, *, suspended: bool = False) -> bool:
+    if not (st.use_gpencil and getattr(view_layer, "use_grease_pencil", True)):
+        return False
+    if _gp_blender_rendering(space):
+        return False
+    if suspended:
+        return True
+    ob_vp = _viewport_settings(space)
+    if ob_vp is not None and not ob_vp.gp_suppressed:
+        return True
+    return not space.show_object_viewport_grease_pencil
+
+
+def _viewport_keys(scene, view_layer, space, region, rv3d, st, *, suspended: bool = False):
+    use_gp = _viewport_use_gp(view_layer, space, st, suspended=suspended)
+    settings_key = (
+        tuple(sorted((k, v) for k, v in vars(st).items() if k != "viewport_material_preview")),
+        use_gp,
+        _gp_blender_rendering(space),
+    )
+    camera_key = (
+        region.width,
+        region.height,
+        tuple(map(tuple, rv3d.view_matrix)),
+        tuple(map(tuple, rv3d.window_matrix)),
+    )
+    return settings_key, camera_key, use_gp
+
+
+def _find_viewport_target(space_ptr: int, rv3d_ptr: int):
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return None
+    for window in wm.windows:
+        screen = getattr(window, "screen", None)
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            space = area.spaces.active
+            if space is None or space.as_pointer() != space_ptr:
+                continue
+            for region in area.regions:
+                if region.type != 'WINDOW':
+                    continue
+                rv3d = getattr(region, "data", None)
+                if rv3d is not None and rv3d.as_pointer() == rv3d_ptr:
+                    return window, area, space, region, rv3d
+            if not getattr(space, "region_quadviews", None):
+                r3d = getattr(space, "region_3d", None)
+                if r3d is not None:
+                    for region in area.regions:
+                        if region.type == 'WINDOW':
+                            return window, area, space, region, r3d
+    return None
+
+
+def _restore_detached_space(space_ptr: int) -> None:
+    if space_ptr is None:
+        return
+    for screen in getattr(bpy.data, "screens", ()):
+        for area in screen.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            space = area.spaces.active
+            if space is not None and space.as_pointer() == space_ptr:
+                if space.shading.type == 'MATERIAL':
+                    space.shading.type = 'RENDERED'
+                return
+
+
+def _clear_viewports() -> None:
+    global _monitor_active
+    for view in list(_viewports.values()):
+        view.cancel()
+        view.suspended = False
+        view.pending_drop = False
+        view.restoring = False
+    _viewports.clear()
+    _monitor_active = False
+
+
+def _ensure_monitor() -> None:
+    global _monitor_active
+    if _monitor_active:
+        return
+    _monitor_active = True
+    bpy.app.timers.register(_monitor_suspended, first_interval=SUSPENDED_POLL_INTERVAL)
+
+
+def _schedule_drop_to_material(view: "_Viewport", space, scene) -> None:
+    if view.pending_drop or view.suspended:
+        return
+    view.pending_drop = True
+    view.space_ptr = space.as_pointer()
+    view.scene_ptr = scene.as_pointer()
+
+    def _drop():
+        view.pending_drop = False
+        if view not in _viewports.values():
+            return None
+        target = _find_viewport_target(view.space_ptr, view.rv3d_ptr)
+        if target is None:
+            return None
+        window, area, sp, _region, _rv3d = target
+        sc = window.scene
+        if (
+            sc.render.engine != OpenBrushRenderEngine.bl_idname
+            or not _can_use_material_preview(sp, sc)
+            or sp.shading.type != 'RENDERED'
+        ):
+            return None
+        view.suspended = True
+        view.engine_token = None
+        view.scene_ptr = sc.as_pointer()
+        sp.shading.type = 'MATERIAL'
+        area.tag_redraw()
+        _ensure_monitor()
+        return None
+
+    bpy.app.timers.register(_drop, first_interval=0.0)
+
+
+def _monitor_suspended():
+    global _monitor_active
+    try:
+        for _key, view in list(_viewports.items()):
+            if not view.suspended:
+                continue
+            target = _find_viewport_target(view.space_ptr, view.rv3d_ptr)
+            if target is None:
+                view.cancel()
+                view.suspended = False
+                _restore_detached_space(view.space_ptr)
+                continue
+            window, area, space, region, rv3d = target
+            scene = window.scene
+            view.scene_ptr = scene.as_pointer()
+
+            if scene.render.engine != OpenBrushRenderEngine.bl_idname or not renderer_mod.has_wgpu():
+                view.cancel()
+                view.suspended = False
+                continue
+            if space.shading.type != 'MATERIAL':
+                view.cancel()
+                view.suspended = False
+                continue
+            if not scene.openbrush.viewport_material_preview or getattr(space, "region_quadviews", None):
+                view.suspended = False
+                view.restoring = False
+                space.shading.type = 'RENDERED'
+                area.tag_redraw()
+                continue
+
+            st = frame_settings(scene)
+            settings_key, camera_key, _use_gp = _viewport_keys(
+                scene, window.view_layer, space, region, rv3d, st, suspended=True
+            )
+            now = time.perf_counter()
+            if settings_key != view.settings_key or camera_key != view.camera_key:
+                view.settings_key = settings_key
+                view.camera_key = camera_key
+                view.frame = int(st.frame)
+                view.dirty = True
+                view.changed = now
+                view.cancel()
+
+            if view.dirty:
+                view.cancel()
+                if now - view.changed >= VIEWPORT_DELAY:
+                    with bpy.context.temp_override(
+                        window=window, scene=scene, view_layer=window.view_layer
+                    ):
+                        depsgraph = bpy.context.evaluated_depsgraph_get()
+                    view.dirty = False
+                    view.job = _viewport_job(depsgraph, region, rv3d, space, view, suspended=True)
+
+            if not view.dirty and view.job is not None and (view.job.image is not None or view.job.done):
+                if view.job.image is not None:
+                    view.image = view.job.image
+                    view.transparent = view.job.transparent
+                view.suspended = False
+                view.restoring = True
+                space.shading.type = 'RENDERED'
+                area.tag_redraw()
+    except Exception:
+        traceback.print_exc()
+
+    if any(v.suspended for v in _viewports.values()):
+        return SUSPENDED_POLL_INTERVAL
+    _monitor_active = False
+    return None
+
+
+@persistent
+def _on_depsgraph_update(scene, depsgraph):
+    scene_ptr = scene.as_pointer()
+    updates = getattr(depsgraph, "updates", ())
+    if updates and all(_is_scene_only_update(u) for u in updates):
+        return
+    now = time.perf_counter()
+    for view in _viewports.values():
+        if view.suspended and view.scene_ptr == scene_ptr:
+            view.capture_dirty = scene_graph.collect_updates(depsgraph, view.capture_dirty)
+            view.capture = None
+            view.dirty = True
+            view.changed = now
+            view.cancel()
+
+
+@persistent
+def _on_frame_change(scene, depsgraph=None):
+    scene_ptr = scene.as_pointer()
+    now = time.perf_counter()
+    for view in _viewports.values():
+        if view.suspended and view.scene_ptr == scene_ptr:
+            view.capture = None
+            view.capture_dirty = None
+            view.dirty = True
+            view.changed = now
+            view.cancel()
+
+
+@persistent
+def _on_load_pre(_dummy=None):
+    _clear_viewports()
 
 
 class Cancelled(Exception):
@@ -141,60 +415,121 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
 
     # ------------------------------------------------------------------- viewport
 
-    def _viewport(self):
+    def _engine_token(self) -> int:
+        token = self.__dict__.get("_token")
+        if token is None:
+            token = self._token = next(_engine_tokens)
+        return token
+
+    def _viewport(self, context=None):
+        vid = _viewport_id(context)
+        if vid is not None:
+            view = _viewports.get(vid)
+            if view is None:
+                view = _viewports[vid] = _Viewport()
+            rv3d = getattr(context, "region_data", None)
+            space = getattr(context, "space_data", None)
+            if rv3d is not None:
+                view.rv3d_ptr = rv3d.as_pointer()
+            elif space is not None and getattr(space, "region_3d", None) is not None:
+                view.rv3d_ptr = space.region_3d.as_pointer()
+            if space is not None:
+                view.space_ptr = space.as_pointer()
+            return view
         view = self.__dict__.get("_view")
         if view is None:
             view = self._view = _Viewport()
         return view
 
     def view_update(self, context, depsgraph):
-        view = self._viewport()
-        view.capture_dirty = scene_graph.collect_updates(depsgraph, view.capture_dirty)
-        view.capture = None
+        view = self._viewport(context)
+        token = self._engine_token()
+        if view.restoring:
+            view.restoring = False
+            view.engine_token = token
+            return
+        updates = getattr(depsgraph, "updates", ())
+        is_scene_change = (
+            view.capture is None
+            or not updates
+            or any(not _is_scene_only_update(u) for u in updates)
+        )
+        if is_scene_change:
+            view.capture_dirty = scene_graph.collect_updates(depsgraph, view.capture_dirty)
+            view.capture = None
         view.dirty = True
         view.changed = time.perf_counter()
+        view.cancel()
+        space = getattr(context, "space_data", None)
+        if is_scene_change and view.engine_token == token and _can_use_material_preview(space, depsgraph.scene):
+            _schedule_drop_to_material(view, space, depsgraph.scene)
 
     def view_draw(self, context, depsgraph):
-        view = self._viewport()
+        view = self._viewport(context)
+        token = self._engine_token()
+        if view.restoring:
+            view.restoring = False
+            view.engine_token = token
+        is_live_engine = view.engine_token == token
+
         scene = depsgraph.scene
-        region, rv3d = context.region, context.region_data
-        key = (
-            region.width,
-            region.height,
-            context.space_data.show_object_viewport_grease_pencil,
-            _gp_blender_rendering(context.space_data),
-            tuple(map(tuple, rv3d.view_matrix)),
-            tuple(map(tuple, rv3d.window_matrix)),
-            scene.frame_current,
+        region, rv3d, space = context.region, context.region_data, context.space_data
+        gp_ui_key = (
+            bool(space.show_object_viewport_grease_pencil),
+            _gp_blender_rendering(space),
+        )
+        if view.gp_ui_key is not None and gp_ui_key != view.gp_ui_key and context.screen is not None:
+            for area in context.screen.areas:
+                if area.type == 'PROPERTIES':
+                    area.tag_redraw()
+        view.gp_ui_key = gp_ui_key
+
+        st = frame_settings(scene)
+        settings_key, camera_key, _use_gp = _viewport_keys(
+            scene, depsgraph.view_layer, space, region, rv3d, st, suspended=False
         )
         now = time.perf_counter()
-        if key != view.key:
-            if (
-                view.key is not None
-                and (key[2] != view.key[2] or key[3] != view.key[3])
-                and context.screen is not None
-            ):
-                for area in context.screen.areas:
-                    if area.type == 'PROPERTIES':
-                        area.tag_redraw()
-            view.key = key
+        should_drop = False
+        if settings_key != view.settings_key:
+            if is_live_engine and view.frame is not None and int(st.frame) != view.frame:
+                should_drop = True
+            view.settings_key = settings_key
+            view.frame = int(st.frame)
             view.dirty = True
             view.changed = now
-        if _needs_viewport_gp_sync(context.space_data, scene, depsgraph.view_layer):
+        if camera_key != view.camera_key:
+            if is_live_engine:
+                should_drop = True
+            view.camera_key = camera_key
+            view.dirty = True
+            view.changed = now
+
+        if not is_live_engine:
+            view.engine_token = token
+            view.frame = int(st.frame)
+
+        if _needs_viewport_gp_sync(space, scene, depsgraph.view_layer):
             _schedule_viewport_gp_sync()
+
+        has_pkg = renderer_mod.has_wgpu()
+        if should_drop and _can_use_material_preview(space, scene):
+            view.cancel()
+            _schedule_drop_to_material(view, space, scene)
+
         if view.dirty:
             view.cancel()
-            if renderer_mod.has_wgpu() and now - view.changed >= VIEWPORT_DELAY:
+            if not view.pending_drop and has_pkg and now - view.changed >= VIEWPORT_DELAY:
                 view.dirty = False
-                view.job = _viewport_job(context, depsgraph, view)
-        if (view.dirty and renderer_mod.has_wgpu()) or (view.job is not None and not view.job.done):
+                view.job = _viewport_job(depsgraph, region, rv3d, space, view, suspended=False)
+        if not view.pending_drop and ((view.dirty and has_pkg) or (view.job is not None and not view.job.done)):
             self._poll(view)
         if view.job is not None and view.job.image is not None:
             view.image = view.job.image
+            view.transparent = view.job.transparent
 
-        if view.image is None or view.transparent != scene.render.film_transparent:
-            view.transparent = bool(scene.render.film_transparent)
-            view.image = _background_image(scene.openbrush.background_color, view.transparent)
+        if view.image is None or view.transparent != st.transparent:
+            view.transparent = st.transparent
+            view.image = _background_image(st.background_color, view.transparent)
         if view.texture_source is not view.image:
             view.texture = _texture(view.image)
             view.texture_source = view.image
@@ -217,7 +552,9 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
                 else:
                     engine.as_pointer()
             except ReferenceError:
-                view.cancel()
+                view.polling = False
+                if not view.suspended and not view.pending_drop:
+                    view.cancel()
                 return None
             if view.dirty or not done:
                 return 0.1
@@ -237,9 +574,19 @@ class _Viewport:
         self.texture_source = None
         self.transparent = None
         self.dirty = True
-        self.key = None
+        self.camera_key = None
+        self.settings_key = None
+        self.gp_ui_key = None
+        self.frame = None
         self.changed = 0.0
         self.polling = False
+        self.space_ptr = None
+        self.rv3d_ptr = None
+        self.scene_ptr = None
+        self.engine_token = None
+        self.pending_drop = False
+        self.suspended = False
+        self.restoring = False
         # Scene capture reused across camera-only changes. capture_cache holds
         # per-instance records; capture_dirty names IDs changed since the last
         # capture (None = recapture everything).
@@ -269,16 +616,11 @@ def _viewport_capture(depsgraph, st, use_gp: bool, view):
     return view.capture
 
 
-def _viewport_job(context, depsgraph, view):
+def _viewport_job(depsgraph, region, rv3d, space, view, *, suspended: bool = False):
     scene = depsgraph.scene
-    region, rv3d, space = context.region, context.region_data, context.space_data
     st = frame_settings(scene)
     st.supersample = 1
-    use_gp = (
-        scene_graph.gpencil_enabled(depsgraph, st)
-        and not space.show_object_viewport_grease_pencil
-        and not _gp_blender_rendering(space)
-    )
+    use_gp = _viewport_use_gp(depsgraph.view_layer, space, st, suspended=suspended)
     capture = _viewport_capture(depsgraph, st, use_gp, view)
     k = max(0.25, min(1.0, float(st.viewport_scale)))
     w = max(1, int(region.width * k))
@@ -292,6 +634,7 @@ class _ViewportJob:
 
     def __init__(self, *args):
         self.image = None
+        self.transparent = bool(args[2].transparent) if len(args) > 2 else False
         self.done = False
         self._stop = threading.Event()
         threading.Thread(target=self._run, args=args, daemon=True, name="openbrush viewport").start()
@@ -597,9 +940,16 @@ def _startup_sync():
 def register():
     global _draw_handler
     bpy.utils.register_class(OpenBrushRenderEngine)
-    bpy.app.handlers.load_post.append(_on_load_post)
-    bpy.app.handlers.save_pre.append(_on_save_pre)
-    bpy.app.handlers.save_post.append(_on_save_post)
+    handlers = bpy.app.handlers
+    if _on_depsgraph_update not in handlers.depsgraph_update_post:
+        handlers.depsgraph_update_post.append(_on_depsgraph_update)
+    if _on_frame_change not in handlers.frame_change_post:
+        handlers.frame_change_post.append(_on_frame_change)
+    if _on_load_pre not in handlers.load_pre:
+        handlers.load_pre.append(_on_load_pre)
+    handlers.load_post.append(_on_load_post)
+    handlers.save_pre.append(_on_save_pre)
+    handlers.save_post.append(_on_save_post)
     _subscribe_viewport_gp_msgbus()
     if _draw_handler is None:
         _draw_handler = bpy.types.SpaceView3D.draw_handler_add(
@@ -616,16 +966,24 @@ def unregister():
         bpy.app.timers.unregister(_startup_sync)
     if bpy.app.timers.is_registered(_deferred_viewport_gp_sync):
         bpy.app.timers.unregister(_deferred_viewport_gp_sync)
-    if _on_load_post in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(_on_load_post)
-    if _on_save_pre in bpy.app.handlers.save_pre:
-        bpy.app.handlers.save_pre.remove(_on_save_pre)
-    if _on_save_post in bpy.app.handlers.save_post:
-        bpy.app.handlers.save_post.remove(_on_save_post)
+    if bpy.app.timers.is_registered(_monitor_suspended):
+        bpy.app.timers.unregister(_monitor_suspended)
+    handlers = bpy.app.handlers
+    for lst, fn in (
+        (handlers.depsgraph_update_post, _on_depsgraph_update),
+        (handlers.frame_change_post, _on_frame_change),
+        (handlers.load_pre, _on_load_pre),
+        (handlers.load_post, _on_load_post),
+        (handlers.save_pre, _on_save_pre),
+        (handlers.save_post, _on_save_post),
+    ):
+        while fn in lst:
+            lst.remove(fn)
     bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
     if _draw_handler is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_draw_handler, 'WINDOW')
         _draw_handler = None
+    _clear_viewports()
     restore_suppressed_viewport_gp(redraw=True)
     bpy.utils.unregister_class(OpenBrushRenderEngine)
     renderer_mod.shutdown()

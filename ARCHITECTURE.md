@@ -53,7 +53,17 @@ scene-linear premultiplied RGBA + optional Depth (meters) -> engine.py
   resident.
 - `view_draw` debounces camera changes (`VIEWPORT_DELAY = 0.2`), dispatches
   `_ViewportJob` on a background daemon thread, and polls from a main-thread
-  timer so background threads never touch a freed `RenderEngine`.
+  timer so background threads never touch a freed `RenderEngine`. Per-viewport
+  state lives in a module-level `_viewports` dict keyed by viewport pointer.
+- Optional `viewport_material_preview` drops `'RENDERED'` viewports to
+  `'MATERIAL'` on scene edits, timeline frame changes, or camera moves
+  (deferred via `bpy.app.timers`), uses `depsgraph_update_post`,
+  `frame_change_post`, and a monitor timer to debounce and render in the
+  background, and restores `'RENDERED'` once the new frame is ready. When
+  `gp_blender_rendering` is off, Blender's Grease Pencil preview appears while
+  dropped to `'MATERIAL'`, while Open Brush still renders Grease Pencil
+  strokes in the background without triggering a redundant re-render on
+  restore.
 - The viewport keeps its scene capture across camera-only changes.
   `view_update` folds `depsgraph.updates` into a dirty set
   (`scene_graph.collect_updates`), and `capture_scene(cache=, dirty=)` then

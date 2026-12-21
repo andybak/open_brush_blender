@@ -120,6 +120,14 @@ class OpenBrushSettings(PropertyGroup):
         subtype='FACTOR',
         description="Resolution scale used in the rendered 3D viewport",
     )
+    viewport_material_preview: BoolProperty(
+        name="Material Preview While Updating",
+        default=False,
+        description=(
+            "Drop the 3D viewport to Material Preview during scene edits and camera orbits, "
+            "and restore Rendered mode once the new frame is ready"
+        ),
+    )
     seed: IntProperty(
         name="Seed",
         default=0,

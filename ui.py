@@ -292,6 +292,7 @@ class OPENBRUSH_PT_render(_RenderPanel, Panel):
         col.prop(st, "scene_scale")
         col.prop(st, "supersample")
         col.prop(st, "viewport_scale")
+        col.prop(st, "viewport_material_preview")
         col.prop(st, "seed")
         sub = col.column()
         sub.active = not scene.render.film_transparent
