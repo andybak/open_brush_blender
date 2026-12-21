@@ -105,6 +105,9 @@ def _install_bpy_stubs():
     bpy_types_mod.Operator = type("Operator", (), {})
     bpy_types_mod.PropertyGroup = type("PropertyGroup", (), {})
     bpy_types_mod.Scene = type("Scene", (), {})
+    bpy_types_mod.Screen = type("Screen", (), {})
+    bpy_types_mod.WorkSpace = type("WorkSpace", (), {})
+    bpy_types_mod.WindowManager = type("WindowManager", (), {})
     bpy_types_mod.Material = type("Material", (), {})
     bpy_types_mod.NodeTree = type("NodeTree", (), {})
     bpy_types_mod.Library = type("Library", (), {})
@@ -319,6 +322,10 @@ class _SpaceList(list):
 
 def _scene_update():
     return SimpleNamespace(id=SimpleNamespace(id_type='SCENE'))
+
+
+def _screen_update():
+    return SimpleNamespace(id=SimpleNamespace(id_type='SCREEN'))
 
 
 def _mesh_update(name="Cube"):
@@ -657,12 +664,11 @@ class TestViewportMaterialPreview(unittest.TestCase):
         self.assertFalse(rig.space.show_object_viewport_grease_pencil)
         self.assertTrue(rig.ob_vp.gp_suppressed)
 
-        # Orbit drops to MATERIAL; sync_viewport_gp_all restores Blender's GP preview
+        # Orbit drops to MATERIAL; _drop() synchronously restores Blender's GP preview
         _orbit(rig.rv3d, 1.0)
         eng.view_draw(rig.context, rig.depsgraph)
         self.timers.run_due(1)
         self.assertEqual(rig.shading.type, 'MATERIAL')
-        self.engine.sync_viewport_gp_all()
         self.assertTrue(rig.space.show_object_viewport_grease_pencil)
         self.assertFalse(rig.ob_vp.gp_suppressed)
 
@@ -676,21 +682,92 @@ class TestViewportMaterialPreview(unittest.TestCase):
         job2.done = True
         self.engine._monitor_suspended()
         self.assertEqual(rig.shading.type, 'RENDERED')
+        # _monitor_suspended() synchronously re-suppresses Blender's GP overlay on restore
+        self.assertFalse(rig.space.show_object_viewport_grease_pencil)
+        self.assertTrue(rig.ob_vp.gp_suppressed)
+        self.assertFalse(self.engine._needs_viewport_gp_sync(rig.space, rig.scene, rig.view_layer))
 
-        # Returning to RENDERED before gp_sync re-suppresses must NOT trigger a redundant job
+        # Returning to RENDERED must NOT trigger a redundant job or re-drop on empty/SCREEN updates
         eng2 = self._new_engine(5004)
         eng2.view_update(rig.context, rig.depsgraph)
         eng2.view_draw(rig.context, rig.depsgraph)
         self.assertFalse(view.dirty)
+        self.assertFalse(view.pending_drop)
         self.assertEqual(len(_FakeJob.instances), 2)
 
-        # After gp_sync re-suppresses Blender's GP overlay, still no redundant job
-        self.engine.sync_viewport_gp_all()
-        self.assertFalse(rig.space.show_object_viewport_grease_pencil)
-        self.assertTrue(rig.ob_vp.gp_suppressed)
-        eng2.view_draw(rig.context, rig.depsgraph)
+        rig.depsgraph.updates = []
+        eng2.view_update(rig.context, rig.depsgraph)
         self.assertFalse(view.dirty)
+        self.assertFalse(view.pending_drop)
+        rig.depsgraph.updates = [_screen_update()]
+        eng2.view_update(rig.context, rig.depsgraph)
+        self.assertFalse(view.pending_drop)
+        self.assertEqual(rig.shading.type, 'RENDERED')
         self.assertEqual(len(_FakeJob.instances), 2)
+
+    def test_empty_and_screen_updates_do_not_drop_or_cancel_suspended(self) -> None:
+        rig = _make_rig(self.bpy, preview=True)
+        eng = self._new_engine()
+        view = self._initial_render(rig, eng)
+        cached_cap = view.capture
+
+        # Live engine ignores empty updates completely
+        rig.depsgraph.updates = []
+        eng.view_update(rig.context, rig.depsgraph)
+        self.assertFalse(view.dirty)
+        self.assertFalse(view.pending_drop)
+        self.assertIs(view.capture, cached_cap)
+
+        # SCREEN update does not drop to MATERIAL or clear capture
+        rig.depsgraph.updates = [_screen_update()]
+        eng.view_update(rig.context, rig.depsgraph)
+        self.assertFalse(view.pending_drop)
+        self.assertIs(view.capture, cached_cap)
+        self.assertEqual(rig.shading.type, 'RENDERED')
+
+        # Orbit to suspend and launch a job
+        _orbit(rig.rv3d, 1.5)
+        eng.view_draw(rig.context, rig.depsgraph)
+        self.timers.run_due(1)
+        self.assertTrue(view.suspended)
+        self.clock[0] += self.engine.VIEWPORT_DELAY + 0.05
+        self.engine._monitor_suspended()
+        job2 = _FakeJob.instances[-1]
+        self.assertFalse(job2.cancelled)
+
+        # Empty and SCREEN depsgraph updates while suspended must not cancel job2 or clear capture
+        for updates in ([], [_screen_update()]):
+            rig.depsgraph.updates = updates
+            self.engine._on_depsgraph_update(rig.scene, rig.depsgraph)
+            self.assertFalse(job2.cancelled)
+            self.assertIs(view.capture, cached_cap)
+
+    def test_view_draw_before_empty_view_update_on_restore_does_not_flicker(self) -> None:
+        rig = _make_rig(self.bpy, preview=True)
+        eng = self._new_engine()
+        view = self._initial_render(rig, eng)
+
+        rig.depsgraph.updates = [_mesh_update("Cube")]
+        eng.view_update(rig.context, rig.depsgraph)
+        self.timers.run_due(1)
+        self.clock[0] += self.engine.VIEWPORT_DELAY + 0.05
+        self.engine._monitor_suspended()
+        job2 = _FakeJob.instances[-1]
+        job2.image = _px(0.6)
+        job2.done = True
+        self.engine._monitor_suspended()
+        self.assertEqual(rig.shading.type, 'RENDERED')
+        self.assertTrue(view.restoring)
+
+        # Blender calls view_draw BEFORE an empty view_update on the new engine
+        eng2 = self._new_engine(5005)
+        eng2.view_draw(rig.context, rig.depsgraph)
+        self.assertFalse(view.restoring)
+        rig.depsgraph.updates = []
+        eng2.view_update(rig.context, rig.depsgraph)
+        self.assertFalse(view.pending_drop)
+        self.assertFalse(view.dirty)
+        self.assertEqual(rig.shading.type, 'RENDERED')
 
     def test_transparent_change_while_suspended_preserves_restored_image(self) -> None:
         rig = _make_rig(self.bpy, preview=True)

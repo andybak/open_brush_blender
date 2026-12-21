@@ -28,12 +28,32 @@ _engine_tokens = itertools.count(1)
 _monitor_active = False
 
 
-def _is_scene_only_update(update) -> bool:
-    id_ = update.id
-    if getattr(id_, "id_type", None) == 'SCENE':
-        return True
-    scene_cls = getattr(bpy.types, "Scene", None)
-    return scene_cls is not None and isinstance(id_, scene_cls)
+_NON_SCENE_ID_TYPES = frozenset({'SCENE', 'SCREEN', 'WORKSPACE', 'WINDOWMANAGER'})
+
+
+def _is_scene_content_update(update) -> bool:
+    id_ = getattr(update, "id", None)
+    if id_ is None:
+        return False
+    id_type = getattr(id_, "id_type", None)
+    if id_type is not None:
+        return id_type not in _NON_SCENE_ID_TYPES
+    for cls_name in ("Scene", "Screen", "WorkSpace", "WindowManager"):
+        cls = getattr(bpy.types, cls_name, None)
+        if cls is not None and isinstance(id_, cls):
+            return False
+    return True
+
+
+def _sync_viewport_gp_one(space, scene, view_layer=None) -> None:
+    global _syncing_gp
+    if _syncing_gp:
+        return
+    _syncing_gp = True
+    try:
+        sync_viewport_gp(space, scene, view_layer)
+    finally:
+        _syncing_gp = False
 
 
 def _viewport_id(context) -> int | None:
@@ -156,7 +176,8 @@ def _ensure_monitor() -> None:
     if _monitor_active:
         return
     _monitor_active = True
-    bpy.app.timers.register(_monitor_suspended, first_interval=SUSPENDED_POLL_INTERVAL)
+    if not bpy.app.timers.is_registered(_monitor_suspended):
+        bpy.app.timers.register(_monitor_suspended, first_interval=SUSPENDED_POLL_INTERVAL)
 
 
 def _schedule_drop_to_material(view: "_Viewport", space, scene) -> None:
@@ -185,6 +206,7 @@ def _schedule_drop_to_material(view: "_Viewport", space, scene) -> None:
         view.engine_token = None
         view.scene_ptr = sc.as_pointer()
         sp.shading.type = 'MATERIAL'
+        _sync_viewport_gp_one(sp, sc, window.view_layer)
         area.tag_redraw()
         _ensure_monitor()
         return None
@@ -220,6 +242,7 @@ def _monitor_suspended():
                 view.suspended = False
                 view.restoring = False
                 space.shading.type = 'RENDERED'
+                _sync_viewport_gp_one(space, scene, window.view_layer)
                 area.tag_redraw()
                 continue
 
@@ -253,6 +276,7 @@ def _monitor_suspended():
                 view.suspended = False
                 view.restoring = True
                 space.shading.type = 'RENDERED'
+                _sync_viewport_gp_one(space, scene, window.view_layer)
                 area.tag_redraw()
     except Exception:
         traceback.print_exc()
@@ -265,9 +289,11 @@ def _monitor_suspended():
 
 @persistent
 def _on_depsgraph_update(scene, depsgraph):
+    if _syncing_gp:
+        return
     scene_ptr = scene.as_pointer()
     updates = getattr(depsgraph, "updates", ())
-    if updates and all(_is_scene_only_update(u) for u in updates):
+    if not updates or not any(_is_scene_content_update(u) for u in updates):
         return
     now = time.perf_counter()
     for view in _viewports.values():
@@ -448,20 +474,20 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
             view.restoring = False
             view.engine_token = token
             return
+        if _syncing_gp:
+            return
         updates = getattr(depsgraph, "updates", ())
-        is_scene_change = (
-            view.capture is None
-            or not updates
-            or any(not _is_scene_only_update(u) for u in updates)
-        )
-        if is_scene_change:
+        has_content_update = any(_is_scene_content_update(u) for u in updates)
+        if view.capture is None or has_content_update:
             view.capture_dirty = scene_graph.collect_updates(depsgraph, view.capture_dirty)
             view.capture = None
+        if not updates and view.capture is not None and view.engine_token == token:
+            return
         view.dirty = True
         view.changed = time.perf_counter()
         view.cancel()
         space = getattr(context, "space_data", None)
-        if is_scene_change and view.engine_token == token and _can_use_material_preview(space, depsgraph.scene):
+        if has_content_update and view.engine_token == token and _can_use_material_preview(space, depsgraph.scene):
             _schedule_drop_to_material(view, space, depsgraph.scene)
 
     def view_draw(self, context, depsgraph):
