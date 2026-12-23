@@ -302,13 +302,30 @@ def _orient_polyline(pts_ob: np.ndarray, tilts: Optional[np.ndarray], cam) -> Li
     return quats
 
 
-def _recorded_orientations(orient_b: np.ndarray) -> List[Quat]:
-    """Convert ``(n, 6)`` Blender-space forward/up vectors to Open Brush orientations."""
-    vecs = blender_to_ob_normals(orient_b.reshape(-1, 3)).reshape(-1, 6)
-    return [
-        Quat.look_rotation(Vec3(fx, fy, fz), Vec3(ux, uy, uz))
-        for fx, fy, fz, ux, uy, uz in vecs.tolist()
-    ]
+def _attribute_orientations(pts_ob: np.ndarray, rows: np.ndarray) -> List[Quat]:
+    """Orientations from per-point ``(n, 7)`` tilt, normal and up (Blender space).
+
+    A zero up vector becomes ``cross(normal, tangent)``, the direction across the
+    ribbon, as in ``_orient_polyline``.
+    """
+    pts = np.asarray(pts_ob, dtype=np.float64)
+    tangent = np.empty_like(pts)
+    tangent[0] = pts[1] - pts[0]
+    tangent[-1] = pts[-1] - pts[-2]
+    tangent[1:-1] = pts[2:] - pts[:-2]
+    tangent = _normalize_rows(tangent)
+    normal = _normalize_rows(blender_to_ob_normals(rows[:, 1:4]))
+    up = blender_to_ob_normals(rows[:, 4:7])
+    unset = _sqr_rows(up) < 1e-12
+    up[unset] = _cross_rows(normal, tangent)[unset]
+
+    quats: List[Quat] = []
+    for tilt, n, u, t in zip(rows[:, 0].tolist(), normal.tolist(), up.tolist(), tangent.tolist()):
+        frame = Quat.look_rotation(Vec3(*n), Vec3(*u))
+        if abs(tilt) > 1e-6:
+            frame = Quat.angle_axis(math.degrees(tilt), Vec3(*t)) * frame
+        quats.append(frame)
+    return quats
 
 
 def _build_chunk_mesh(
@@ -380,14 +397,15 @@ def polyline_to_draw_items(
 ) -> List[DrawItem]:
     """Convert a 3D Blender-space polyline into one or more Open Brush DrawItems.
 
-    ``orient`` holds recorded ``(n, 6)`` forward/up vectors. Without it, strokes
-    face the camera, rotated by ``tilts``.
+    ``orient`` holds ``(n, 6)`` normal/up vectors for the ribbon to follow. Without
+    it, strokes face the camera. ``tilts`` rotates either one about the stroke.
     """
     pts = np.asarray(pts_b, dtype=np.float64)
     rad = np.asarray(radii_b, dtype=np.float64)
-    # Recorded orientations replace tilt, so either one travels with the points as ``tlt``.
-    tlt = orient if orient is not None else tilts
-    tlt = np.asarray(tlt, dtype=np.float64) if tlt is not None else None
+    tlt = np.asarray(tilts, dtype=np.float64) if tilts is not None else None
+    if orient is not None:
+        # Carry the vectors through the resampling below as extra columns beside tilt.
+        tlt = np.column_stack((tlt if tlt is not None else np.zeros(len(pts)), orient))
     if len(pts) < 2 or alpha <= 0.001:
         return []
 
@@ -433,7 +451,7 @@ def polyline_to_draw_items(
     brush_size_ob = max(1e-3, 2.0 * max_radius_ob * float(size_scale))
     desc = resolve_descriptor(brush_name)
     if orient is not None:
-        quats = _recorded_orientations(tlt)
+        quats = _attribute_orientations(pts_ob, tlt)
     else:
         quats = _orient_polyline(pts_ob, tlt, cam)
 
@@ -1012,6 +1030,7 @@ def _curve_items(curve, cam, st, idx: int) -> List[DrawItem]:
         seed,
         cam,
         tilts=curve.tilt,
+        orient=getattr(curve, "orient", None),
         cyclic=curve.cyclic,
     )
 

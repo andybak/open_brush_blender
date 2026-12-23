@@ -692,6 +692,63 @@ class PNGAndPreferencesTest(unittest.TestCase):
         self.assertFalse(any(ng.get(addon.engine.VG_BRIDGE_SIG_PROP) is not None for ng in bpy.data.node_groups))
 
 
+class StrokeNormalTest(unittest.TestCase):
+    """``stroke_normal`` stored by Geometry Nodes orients ribbons. The camera looks along +Y."""
+
+    def _store_normal(self, ob, value):
+        ng = bpy.data.node_groups.new("StoreNormal", 'GeometryNodeTree')
+        ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+        ng.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        store = ng.nodes.new('GeometryNodeStoreNamedAttribute')
+        store.data_type = 'FLOAT_VECTOR'
+        store.domain = 'POINT'
+        store.inputs["Name"].default_value = "stroke_normal"
+        next(s for s in store.inputs if s.name == "Value" and s.enabled).default_value = value
+        ng.links.new(ng.nodes.new('NodeGroupInput').outputs[0], store.inputs["Geometry"])
+        ng.links.new(store.outputs[0], ng.nodes.new('NodeGroupOutput').inputs[0])
+        ob.modifiers.new("StoreNormal", 'NODES').node_group = ng
+
+    def _extent(self, ob):
+        for other in bpy.context.selected_objects:
+            other.select_set(False)
+        ob.select_set(True)
+        self.assertEqual(bpy.ops.openbrush.bake_strokes(), {'FINISHED'})
+        baked = bpy.context.active_object
+        co = np.array([baked.matrix_world @ v.co for v in baked.data.vertices])
+        bpy.data.objects.remove(baked)
+        return np.ptp(co, axis=0)
+
+    def _check(self, ob):
+        facing_camera = self._extent(ob)
+        self.assertGreater(facing_camera[2], 0.05)
+        self.assertLess(facing_camera[1], 0.02)
+        self._store_normal(ob, (0.0, 0.0, 1.0))
+        facing_up = self._extent(ob)
+        self.assertGreater(facing_up[1], 0.05)
+        self.assertLess(facing_up[2], 1e-3)
+
+    @unittest.skipUnless(bpy.app.version >= (4, 3, 0), "requires Grease Pencil v3")
+    def test_grease_pencil(self):
+        sc = empty_scene()
+        sc.openbrush.gp_brush = "Ink"
+        self._check(T.add_gpencil_v3("GP", [(x * 0.2 - 1.0, 0.0, 0.0) for x in range(11)]))
+
+    def test_curves(self):
+        sc = empty_scene()
+        sc.openbrush.curve_brush = "Ink"
+        sc.openbrush.curve_default_radius = 0.05
+        data = bpy.data.hair_curves.new("Hair")
+        if not hasattr(data, "add_curves"):
+            self.skipTest("requires Curves.add_curves")
+        data.add_curves([11])
+        data.position_data.foreach_set("vector", [c for x in range(11) for c in (x * 0.2 - 1.0, 0.0, 0.0)])
+        radius = data.attributes.get("radius") or data.attributes.new("radius", 'FLOAT', 'POINT')
+        radius.data.foreach_set("value", [1.0] * 11)
+        ob = bpy.data.objects.new("Hair", data)
+        sc.collection.objects.link(ob)
+        self._check(ob)
+
+
 if __name__ == "__main__":
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     result = unittest.main(argv=["test_render"] + argv, exit=False, verbosity=2).result

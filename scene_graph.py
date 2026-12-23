@@ -470,6 +470,38 @@ def _attr(attrs, name: str, n: int, default):
     return buf.reshape(n, width).astype(np.float64) if width > 1 else buf.astype(np.float64)
 
 
+# Optional per-point FLOAT_VECTOR attributes, in object (or GP drawing) space:
+# the direction the ribbon faces, and an up direction for brushes that also need roll.
+NORMAL_ATTR = "stroke_normal"
+UP_ATTR = "stroke_up"
+
+
+def _point_orient(at, n: int):
+    """Per-point ``(n, 6)`` normal/up vectors, or None without a usable normal attribute.
+
+    Up vectors are zero where unset; ``strokes`` derives those from the stroke direction.
+    """
+    a = at.get(NORMAL_ATTR)
+    if a is None or a.data_type != 'FLOAT_VECTOR' or len(a.data) != n:
+        return None
+    zero = (0.0, 0.0, 0.0)
+    return np.concatenate((_attr(at, NORMAL_ATTR, n, zero), _attr(at, UP_ATTR, n, zero)), axis=1)
+
+
+def _has_normals(orient) -> bool:
+    """True if every point has a normal. New points default to zero, meaning "face the camera"."""
+    return orient is not None and bool((np.abs(orient[:, :3]).max(axis=1) > 1e-6).all())
+
+
+def _transform_orient(orient: np.ndarray, L3: np.ndarray) -> np.ndarray:
+    """Transform normals by the inverse transpose and up vectors as directions."""
+    try:
+        normals = orient[:, :3] @ np.linalg.inv(L3)
+    except np.linalg.LinAlgError:
+        normals = orient[:, :3] @ L3.T
+    return np.concatenate((normals, orient[:, 3:6] @ L3.T), axis=1)
+
+
 def _capture_curves_v3(ob, M: np.ndarray, mat_cache: dict):
     data = ob.data
     if not hasattr(data, "curve_offset_data") and not hasattr(data, "curve_offsets"):
@@ -488,6 +520,7 @@ def _capture_curves_v3(ob, M: np.ndarray, mat_cache: dict):
     P_all = _attr(at, "position", n, (0.0, 0.0, 0.0))
     rad_all = _attr(at, "radius", n, 1.0)
     tilt_all = _attr(at, "tilt", n, 0.0)
+    orient_all = _point_orient(at, n)
     cyclic_all = _attr(at, "cyclic", nc, 0).astype(bool)
     slots = ob.material_slots
     mat = slots[0].material if len(slots) else None
@@ -497,11 +530,13 @@ def _capture_curves_v3(ob, M: np.ndarray, mat_cache: dict):
         a, b = int(offs[c]), int(offs[c + 1])
         if b - a < 2:
             continue
+        orient = orient_all[a:b] if orient_all is not None else None
         out.append(SimpleNamespace(
             name=ob.original.name,
             P=P_all[a:b] @ R.T + t,
             radius=np.maximum(rad_all[a:b], 0.0) * scale,
             tilt=tilt_all[a:b],
+            orient=_transform_orient(orient, R) if _has_normals(orient) else None,
             cyclic=bool(cyclic_all[c]),
             scale=scale,
             material=mat_rec,
@@ -775,20 +810,6 @@ def _gp_layer_matrix(ob_matrix: np.ndarray, layer, depsgraph) -> np.ndarray:
     return world @ np.array(layer.matrix_parent_inverse, dtype=np.float64) @ local
 
 
-# Optional per-point FLOAT_VECTOR attributes holding the pointer's forward and up
-# directions in drawing space. Written by the Open Brush Blender Connector.
-ORIENT_ATTRS = ("openbrush_forward", "openbrush_up")
-
-
-def _gp_orient(at, n: int):
-    """Per-point ``(n, 6)`` forward/up vectors, or None if the drawing has none."""
-    for name in ORIENT_ATTRS:
-        a = at.get(name)
-        if a is None or a.data_type != 'FLOAT_VECTOR' or len(a.data) != n:
-            return None
-    return np.concatenate([_attr(at, name, n, (0.0, 0.0, 0.0)) for name in ORIENT_ATTRS], axis=1)
-
-
 def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
     frame = layer.current_frame()
     drawing = frame.drawing if frame is not None else None
@@ -805,7 +826,7 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
     radius = _attr(at, "radius", n, 0.01)
     alpha = _attr(at, "opacity", n, 1.0) * opacity
     vcol = _attr(at, "vertex_color", n, (0.0, 0.0, 0.0, 0.0))
-    orient = _gp_orient(at, n)
+    orient = _point_orient(at, n)
     kinds = _attr(at, "curve_type", nc, CATMULL_ROM).astype(int)
     cyclic = _attr(at, "cyclic", nc, 0).astype(bool)
     mats = _attr(at, "material_index", nc, 0).astype(int)
@@ -855,10 +876,7 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
         if b <= a or mat.hide:
             continue
         rows = np.concatenate((P[a:b], radius[a:b, None], alpha[a:b, None], vcol[a:b]), axis=1)
-        # Strokes drawn in Blender have zero vectors here: leave those camera-facing.
-        has_orient = orient is not None and bool(
-            (np.abs(orient[a:b]).reshape(-1, 2, 3).max(axis=2) > 1e-6).all()
-        )
+        has_orient = orient is not None and _has_normals(orient[a:b])
         if has_orient:
             rows = np.concatenate((rows, orient[a:b]), axis=1)
         used_kind = POLY
@@ -881,7 +899,7 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
                 "fill_group": int(fill_id[c]),
             }
         if has_orient:
-            kw["orient"] = (rows[:, 9:15].reshape(-1, 3) @ L[:3, :3].T).reshape(-1, 6)
+            kw["orient"] = _transform_orient(rows[:, 9:15], L[:3, :3])
         if brush_idx is not None:
             s_brush, s_pbrushes = _resample_point_brushes(
                 brush_idx[a:b], used_kind, bool(cyclic[c]), c_res, len(rows), vg_brushes

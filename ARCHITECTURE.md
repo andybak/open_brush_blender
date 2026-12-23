@@ -97,10 +97,11 @@ scene-linear premultiplied RGBA + optional Depth (meters) -> engine.py
   pinned-to-last Geometry Nodes modifier (`.OpenBrush_VG`) that writes the
   winning group index to `__openbrush_vg_brush` and is stripped on `save_pre`,
   engine switch, and add-on unregister.
-- `GREASEPENCIL` v3 points may carry `openbrush_forward` and `openbrush_up`
-  vector attributes (written by openbrush-blender-connector) with the pointer
-  orientation recorded in Open Brush. Strokes where every point has them use
-  that orientation; all others face the camera.
+- `GREASEPENCIL` v3 and `CURVES` points may carry a `stroke_normal` vector
+  attribute (and optionally `stroke_up`) giving the direction the ribbon faces.
+  A stroke uses it only if every point has a non-zero normal; otherwise it faces
+  the camera. Normals are transformed by the inverse transpose, tilt is applied
+  on top, and a missing up vector is derived from the stroke direction.
 
 ## Color Management
 

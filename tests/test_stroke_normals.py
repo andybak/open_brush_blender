@@ -1,4 +1,4 @@
-"""Pure-Python tests for recorded per-point orientations on Grease Pencil strokes."""
+"""Pure-Python tests for per-point stroke normals."""
 
 from __future__ import annotations
 
@@ -13,30 +13,53 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_gp_vertex_groups as gp_tests  # noqa: E402
 
 
-class RecordedOrientationTests(unittest.TestCase):
+class StrokeNormalTests(unittest.TestCase):
     # Same stubbed package setup as the vertex group tests
     setUpClass = classmethod(gp_tests.TestGPVertexGroupBrushes.setUpClass.__func__)
     tearDownClass = classmethod(gp_tests.TestGPVertexGroupBrushes.tearDownClass.__func__)
 
-    def _ribbon(self, forward, n=8, brush="Ink"):
+    def _ribbon(self, forward, n=8, brush="Ink", up=(1.0, 0.0, 0.0), tilt=None):
         pts = np.stack([np.linspace(0, 1, n), np.zeros(n), np.zeros(n)], axis=1)
         orient = None
         if forward is not None:
-            orient = np.tile(np.array([*forward, 1.0, 0.0, 0.0]), (n, 1))
+            orient = np.tile(np.array([*forward, *up]), (n, 1))
         items = self.strokes.polyline_to_draw_items(
-            pts, np.full(n, 0.05), (1, 0, 0), 1.0, brush, 1.0, 10.0, 0, gp_tests._make_cam(), orient=orient
+            pts, np.full(n, 0.05), (1, 0, 0), 1.0, brush, 1.0, 10.0, 0, gp_tests._make_cam(),
+            orient=orient, tilts=None if tilt is None else np.full(n, tilt),
         )
         self.assertTrue(items)
         verts = np.concatenate([np.asarray(i.mesh.vertices) for i in items])
         return np.ptp(self.strokes.ob_to_blender_points(verts, 10.0), axis=0)
 
-    def test_ribbon_lies_in_plane_of_recorded_normal(self):
+    def test_ribbon_lies_in_plane_of_given_normal(self):
         facing_z = self._ribbon((0, 0, 1))
         self.assertGreater(facing_z[1], 0.05)
         self.assertLess(facing_z[2], 1e-4)
         facing_y = self._ribbon((0, 1, 0))
         self.assertGreater(facing_y[2], 0.05)
         self.assertLess(facing_y[1], 1e-4)
+
+    def test_up_is_optional(self):
+        for brush in ("Ink", "Flat", "ThickPaint", "Splatter", "SquarePaper", "Icing"):
+            extent = self._ribbon((0, 0, 1), brush=brush, up=(0, 0, 0))
+            self.assertTrue(np.isfinite(extent).all(), brush)
+            self.assertGreater(extent[1], 0.02, brush)
+
+    def test_tilt_rotates_about_stroke(self):
+        extent = self._ribbon((0, 0, 1), up=(0, 0, 0), tilt=np.pi / 2)
+        self.assertGreater(extent[2], 0.05)
+        self.assertLess(extent[1], 1e-4)
+
+    def test_normals_need_every_point_and_follow_scale(self):
+        sg = self.scene_graph
+        orient = np.tile([0.0, 1.0, 1.0, 0.0, 0.0, 0.0], (3, 1))
+        self.assertTrue(sg._has_normals(orient))
+        # A surface tilted 45 degrees, stretched along Z: its normal leans towards Y
+        out = sg._transform_orient(orient, np.diag([1.0, 1.0, 2.0]))
+        np.testing.assert_allclose(out[0, :3], [0.0, 1.0, 0.5])
+        orient[1, :3] = 0.0
+        self.assertFalse(sg._has_normals(orient))
+        self.assertFalse(sg._has_normals(None))
 
     def test_sparse_stroke_is_subdivided_with_orientation(self):
         extent = self._ribbon((0, 0, 1), n=2)
