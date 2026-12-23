@@ -1,0 +1,64 @@
+"""Pure-Python tests for recorded per-point orientations on Grease Pencil strokes."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import test_gp_vertex_groups as gp_tests  # noqa: E402
+
+
+class RecordedOrientationTests(unittest.TestCase):
+    # Same stubbed package setup as the vertex group tests
+    setUpClass = classmethod(gp_tests.TestGPVertexGroupBrushes.setUpClass.__func__)
+    tearDownClass = classmethod(gp_tests.TestGPVertexGroupBrushes.tearDownClass.__func__)
+
+    def _ribbon(self, forward, n=8, brush="Ink"):
+        pts = np.stack([np.linspace(0, 1, n), np.zeros(n), np.zeros(n)], axis=1)
+        orient = None
+        if forward is not None:
+            orient = np.tile(np.array([*forward, 1.0, 0.0, 0.0]), (n, 1))
+        items = self.strokes.polyline_to_draw_items(
+            pts, np.full(n, 0.05), (1, 0, 0), 1.0, brush, 1.0, 10.0, 0, gp_tests._make_cam(), orient=orient
+        )
+        self.assertTrue(items)
+        verts = np.concatenate([np.asarray(i.mesh.vertices) for i in items])
+        return np.ptp(self.strokes.ob_to_blender_points(verts, 10.0), axis=0)
+
+    def test_ribbon_lies_in_plane_of_recorded_normal(self):
+        facing_z = self._ribbon((0, 0, 1))
+        self.assertGreater(facing_z[1], 0.05)
+        self.assertLess(facing_z[2], 1e-4)
+        facing_y = self._ribbon((0, 1, 0))
+        self.assertGreater(facing_y[2], 0.05)
+        self.assertLess(facing_y[1], 1e-4)
+
+    def test_sparse_stroke_is_subdivided_with_orientation(self):
+        extent = self._ribbon((0, 0, 1), n=2)
+        self.assertGreater(extent[1], 0.05)
+        self.assertLess(extent[2], 1e-4)
+
+    def test_without_orientation_faces_camera(self):
+        extent = self._ribbon(None)  # camera looks along Y
+        self.assertGreater(extent[2], 0.05)
+
+    def test_orientation_survives_mixed_brush_split(self):
+        n = 12
+        pts = np.stack([np.linspace(0, 1, n), np.zeros(n), np.zeros(n)], axis=1)
+        stroke = gp_tests._make_stroke(pts, point_brushes=("Ink",) * 6 + ("Flat",) * 6)
+        stroke.orient = np.tile([0.0, 0.0, 1.0, 1.0, 0.0, 0.0], (n, 1))
+        items = self.strokes._gp_stroke_items(stroke, "GP", gp_tests._make_cam(), gp_tests._make_settings(), 0)
+        self.assertEqual({i.descriptor.durable_name for i in items}, {"Ink", "Flat"})
+        for item in items:
+            extent = np.ptp(self.strokes.ob_to_blender_points(item.mesh.vertices, 10.0), axis=0)
+            self.assertGreater(extent[1], 0.05)
+            self.assertLess(extent[2], 1e-4)
+
+
+if __name__ == "__main__":
+    unittest.main()

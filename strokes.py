@@ -302,6 +302,15 @@ def _orient_polyline(pts_ob: np.ndarray, tilts: Optional[np.ndarray], cam) -> Li
     return quats
 
 
+def _recorded_orientations(orient_b: np.ndarray) -> List[Quat]:
+    """Convert ``(n, 6)`` Blender-space forward/up vectors to Open Brush orientations."""
+    vecs = blender_to_ob_normals(orient_b.reshape(-1, 3)).reshape(-1, 6)
+    return [
+        Quat.look_rotation(Vec3(fx, fy, fz), Vec3(ux, uy, uz))
+        for fx, fy, fz, ux, uy, uz in vecs.tolist()
+    ]
+
+
 def _build_chunk_mesh(
     desc: BrushDescriptor,
     pts_ob: np.ndarray,
@@ -365,13 +374,20 @@ def polyline_to_draw_items(
     cam,
     *,
     tilts: Optional[np.ndarray] = None,
+    orient: Optional[np.ndarray] = None,
     cyclic: bool = False,
     max_chunk_pts: int = MAX_CHUNK_PTS,
 ) -> List[DrawItem]:
-    """Convert a 3D Blender-space polyline into one or more Open Brush DrawItems."""
+    """Convert a 3D Blender-space polyline into one or more Open Brush DrawItems.
+
+    ``orient`` holds recorded ``(n, 6)`` forward/up vectors. Without it, strokes
+    face the camera, rotated by ``tilts``.
+    """
     pts = np.asarray(pts_b, dtype=np.float64)
     rad = np.asarray(radii_b, dtype=np.float64)
-    tlt = np.asarray(tilts, dtype=np.float64) if tilts is not None else None
+    # Recorded orientations replace tilt, so either one travels with the points as ``tlt``.
+    tlt = orient if orient is not None else tilts
+    tlt = np.asarray(tlt, dtype=np.float64) if tlt is not None else None
     if len(pts) < 2 or alpha <= 0.001:
         return []
 
@@ -397,7 +413,8 @@ def polyline_to_draw_items(
             new_pts.append(pts[i] + (pts[i + 1] - pts[i]) * ts[:, None])
             new_rad.append(rad[i] + (rad[i + 1] - rad[i]) * ts)
             if new_tlt is not None:
-                new_tlt.append(tlt[i] + (tlt[i + 1] - tlt[i]) * ts)
+                w = ts[:, None] if tlt.ndim == 2 else ts
+                new_tlt.append(tlt[i] + (tlt[i + 1] - tlt[i]) * w)
         new_pts.append(pts[-1:])
         new_rad.append(rad[-1:])
         pts = np.concatenate(new_pts, axis=0)
@@ -415,7 +432,10 @@ def polyline_to_draw_items(
     # Open Brush strokes take diameter (width) in Open Brush units.
     brush_size_ob = max(1e-3, 2.0 * max_radius_ob * float(size_scale))
     desc = resolve_descriptor(brush_name)
-    quats = _orient_polyline(pts_ob, tlt, cam)
+    if orient is not None:
+        quats = _recorded_orientations(tlt)
+    else:
+        quats = _orient_polyline(pts_ob, tlt, cam)
 
     items: List[DrawItem] = []
     step = max(2, int(max_chunk_pts) - 1)
@@ -1088,9 +1108,12 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
 
     point_brushes = getattr(stroke, "point_brushes", None)
     stroke_brush = getattr(stroke, "brush", None)
+    orient = getattr(stroke, "orient", None)
     if point_brushes is not None and len(point_brushes) == len(stroke.P):
+        # Orientation columns ride along with the positions so splits interpolate both.
+        rows = stroke.P if orient is None else np.concatenate((stroke.P, orient), axis=1)
         runs = _split_stroke_by_brush(
-            stroke.P, radii_b, stroke.alpha, point_brushes, default_brush, stroke.cyclic
+            rows, radii_b, stroke.alpha, point_brushes, default_brush, stroke.cyclic
         )
         if len(runs) == 1:
             r_pts, r_rad, r_alpha, r_brush, r_cyc = runs[0]
@@ -1099,7 +1122,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
                 return []
             seed = _stable_seed(st.seed, st.boil_frame, "gp", obj_name, idx)
             return polyline_to_draw_items(
-                r_pts,
+                r_pts[:, :3],
                 r_rad,
                 color_srgb,
                 alpha,
@@ -1108,6 +1131,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
                 st.scene_scale,
                 seed,
                 cam,
+                orient=r_pts[:, 3:] if orient is not None else None,
                 cyclic=r_cyc,
             )
         items: List[DrawItem] = []
@@ -1118,7 +1142,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
             seed = _stable_seed(st.seed, st.boil_frame, "gp", obj_name, idx, ri, r_brush)
             items.extend(
                 polyline_to_draw_items(
-                    r_pts,
+                    r_pts[:, :3],
                     r_rad,
                     color_srgb,
                     a_mean,
@@ -1127,6 +1151,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
                     st.scene_scale,
                     seed,
                     cam,
+                    orient=r_pts[:, 3:] if orient is not None else None,
                     cyclic=r_cyc,
                 )
             )
@@ -1147,6 +1172,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
         st.scene_scale,
         seed,
         cam,
+        orient=orient,
         cyclic=stroke.cyclic,
     )
 

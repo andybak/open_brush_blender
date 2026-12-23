@@ -676,6 +676,7 @@ def _gp_stroke(mat, P, radius, alpha, vcolor, **kw):
         fill_alpha=float(mat.fill_color[3]),
         brush=None,
         point_brushes=None,
+        orient=None,
     )
     s.__dict__.update(kw)
     return s
@@ -774,6 +775,20 @@ def _gp_layer_matrix(ob_matrix: np.ndarray, layer, depsgraph) -> np.ndarray:
     return world @ np.array(layer.matrix_parent_inverse, dtype=np.float64) @ local
 
 
+# Optional per-point FLOAT_VECTOR attributes holding the pointer's forward and up
+# directions in drawing space. Written by the Open Brush Blender Connector.
+ORIENT_ATTRS = ("openbrush_forward", "openbrush_up")
+
+
+def _gp_orient(at, n: int):
+    """Per-point ``(n, 6)`` forward/up vectors, or None if the drawing has none."""
+    for name in ORIENT_ATTRS:
+        a = at.get(name)
+        if a is None or a.data_type != 'FLOAT_VECTOR' or len(a.data) != n:
+            return None
+    return np.concatenate([_attr(at, name, n, (0.0, 0.0, 0.0)) for name in ORIENT_ATTRS], axis=1)
+
+
 def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
     frame = layer.current_frame()
     drawing = frame.drawing if frame is not None else None
@@ -790,6 +805,7 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
     radius = _attr(at, "radius", n, 0.01)
     alpha = _attr(at, "opacity", n, 1.0) * opacity
     vcol = _attr(at, "vertex_color", n, (0.0, 0.0, 0.0, 0.0))
+    orient = _gp_orient(at, n)
     kinds = _attr(at, "curve_type", nc, CATMULL_ROM).astype(int)
     cyclic = _attr(at, "cyclic", nc, 0).astype(bool)
     mats = _attr(at, "material_index", nc, 0).astype(int)
@@ -839,6 +855,12 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
         if b <= a or mat.hide:
             continue
         rows = np.concatenate((P[a:b], radius[a:b, None], alpha[a:b, None], vcol[a:b]), axis=1)
+        # Strokes drawn in Blender have zero vectors here: leave those camera-facing.
+        has_orient = orient is not None and bool(
+            (np.abs(orient[a:b]).reshape(-1, 2, 3).max(axis=2) > 1e-6).all()
+        )
+        if has_orient:
+            rows = np.concatenate((rows, orient[a:b]), axis=1)
         used_kind = POLY
         c_res = int(res[c]) if has_non_poly else 1
         if kinds[c] == CATMULL_ROM:
@@ -858,6 +880,8 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
                 "show_fill": bool(fill_id[c] != 0),
                 "fill_group": int(fill_id[c]),
             }
+        if has_orient:
+            kw["orient"] = (rows[:, 9:15].reshape(-1, 3) @ L[:3, :3].T).reshape(-1, 6)
         if brush_idx is not None:
             s_brush, s_pbrushes = _resample_point_brushes(
                 brush_idx[a:b], used_kind, bool(cyclic[c]), c_res, len(rows), vg_brushes
