@@ -98,7 +98,7 @@ def _viewport_use_gp(view_layer, space, st, *, suspended: bool = False) -> bool:
     ob_vp = _viewport_settings(space)
     if ob_vp is not None and not ob_vp.gp_suppressed:
         return True
-    return not space.show_object_viewport_grease_pencil
+    return not getattr(space, "show_object_viewport_grease_pencil", True)
 
 
 def _viewport_keys(scene, view_layer, space, region, rv3d, st, *, suspended: bool = False):
@@ -716,7 +716,7 @@ def _viewport_settings(space):
 
 def _gp_blender_rendering(space) -> bool:
     ob_vp = _viewport_settings(space)
-    return bool(ob_vp.gp_blender_rendering) if ob_vp is not None else True
+    return bool(ob_vp.gp_blender_rendering) if ob_vp is not None else False
 
 
 def _want_suppress_gp(space, scene, view_layer=None) -> bool:

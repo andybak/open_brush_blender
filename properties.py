@@ -122,7 +122,7 @@ class OpenBrushSettings(PropertyGroup):
     )
     viewport_material_preview: BoolProperty(
         name="Material Preview While Updating",
-        default=False,
+        default=True,
         description=(
             "Drop the 3D viewport to Material Preview during scene edits and camera orbits, "
             "and restore Rendered mode once the new frame is ready"
@@ -326,7 +326,7 @@ class OpenBrushMaterialSettings(PropertyGroup):
 class OpenBrushViewportSettings(PropertyGroup):
     gp_blender_rendering: BoolProperty(
         name="Blender Rendering",
-        default=True,
+        default=False,
         description=(
             "Use Blender's Grease Pencil renderer in Rendered viewport mode "
             "(off uses Open Brush in Rendered mode while keeping Blender's preview active "
