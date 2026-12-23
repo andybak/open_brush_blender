@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import threading
 import time
 import traceback
@@ -23,7 +24,12 @@ SUSPENDED_POLL_INTERVAL = 0.05  # seconds between checks while dropped to Materi
 _MSGBUS_OWNER = object()
 _draw_handler = None
 _syncing_gp = False
+_syncing_vg_bridge = False
 _viewports: dict[int, "_Viewport"] = {}
+
+VG_BRIDGE_MOD_NAME = ".OpenBrush_VG"
+VG_BRIDGE_TREE_NAME = ".OpenBrush_VG_Tree"
+VG_BRIDGE_SIG_PROP = "openbrush_vg_sig"
 _engine_tokens = itertools.count(1)
 _monitor_active = False
 
@@ -289,8 +295,10 @@ def _monitor_suspended():
 
 @persistent
 def _on_depsgraph_update(scene, depsgraph):
-    if _syncing_gp:
+    if _syncing_gp or _syncing_vg_bridge:
         return
+    if _needs_gp_vg_sync():
+        _schedule_gp_vg_sync()
     scene_ptr = scene.as_pointer()
     updates = getattr(depsgraph, "updates", ())
     if not updates or not any(_is_scene_content_update(u) for u in updates):
@@ -536,6 +544,8 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
 
         if _needs_viewport_gp_sync(space, scene, depsgraph.view_layer):
             _schedule_viewport_gp_sync()
+        if _needs_gp_vg_sync():
+            _schedule_gp_vg_sync()
 
         has_pkg = renderer_mod.has_wgpu()
         if should_drop and _can_use_material_preview(space, scene):
@@ -817,6 +827,8 @@ def sync_viewport_gp_all() -> bool:
                         other.tag_redraw()
     finally:
         _syncing_gp = False
+    if _needs_gp_vg_sync():
+        _schedule_gp_vg_sync()
     return changed
 
 
@@ -870,6 +882,202 @@ def restore_suppressed_viewport_gp(redraw: bool = True) -> None:
         _syncing_gp = False
 
 
+def _gp_vg_sig(ob) -> tuple[tuple[int, str], ...]:
+    return tuple((idx, name) for idx, name, _ in scene_graph.gp_vg_brush_entries(ob))
+
+
+def _sig_str(sig) -> str:
+    return json.dumps(sig)
+
+
+def _openbrush_active() -> bool:
+    return hasattr(bpy.data, "scenes") and any(
+        sc.render.engine == OpenBrushRenderEngine.bl_idname for sc in bpy.data.scenes
+    )
+
+
+def _is_editable_gp_v3(ob) -> bool:
+    return ob.type == 'GREASEPENCIL' and (ob.library is None or ob.override_library is not None)
+
+
+def _find_vg_bridge_mod(ob):
+    for mod in ob.modifiers:
+        if mod.name == VG_BRIDGE_MOD_NAME and mod.type == 'NODES':
+            return mod
+    return None
+
+
+def _needs_gp_vg_sync(force: bool = False) -> bool:
+    if not (hasattr(bpy.data, "objects") and hasattr(bpy.data, "node_groups")):
+        return False
+    active = force or _openbrush_active()
+    for ob in bpy.data.objects:
+        if not _is_editable_gp_v3(ob):
+            continue
+        sig = _gp_vg_sig(ob) if active else ()
+        mod = _find_vg_bridge_mod(ob)
+        if not sig:
+            if mod is not None:
+                return True
+            continue
+        if mod is None:
+            return True
+        if (
+            mod != ob.modifiers[-1]
+            or not mod.show_viewport
+            or not mod.show_render
+            or not mod.show_in_editmode
+        ):
+            return True
+        ng = getattr(mod, "node_group", None)
+        if ng is None or ng.get(VG_BRIDGE_SIG_PROP) != _sig_str(sig):
+            return True
+    return False
+
+
+def _get_or_create_vg_bridge_tree(sig):
+    sig_s = _sig_str(sig)
+    for ng in bpy.data.node_groups:
+        if ng.type == 'GEOMETRY' and ng.get(VG_BRIDGE_SIG_PROP) == sig_s:
+            return ng
+    ng = bpy.data.node_groups.new(VG_BRIDGE_TREE_NAME, 'GeometryNodeTree')
+    ng[VG_BRIDGE_SIG_PROP] = sig_s
+    ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    ng.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    nin = ng.nodes.new('NodeGroupInput')
+    nout = ng.nodes.new('NodeGroupOutput')
+
+    best_w_node = ng.nodes.new('ShaderNodeValue')
+    best_w_node.outputs[0].default_value = 0.0
+    best_w = best_w_node.outputs[0]
+
+    best_i_node = ng.nodes.new('FunctionNodeInputInt')
+    best_i_node.integer = -1
+    best_i = best_i_node.outputs[0]
+
+    for vg_idx, vg_name in sig:
+        n_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
+        n_attr.data_type = 'FLOAT'
+        n_attr.inputs["Name"].default_value = vg_name
+
+        n_cmp = ng.nodes.new('FunctionNodeCompare')
+        n_cmp.data_type = 'FLOAT'
+        n_cmp.operation = 'GREATER_THAN'
+        ng.links.new(n_attr.outputs["Attribute"], n_cmp.inputs["A"])
+        ng.links.new(best_w, n_cmp.inputs["B"])
+
+        n_sw_w = ng.nodes.new('GeometryNodeSwitch')
+        n_sw_w.input_type = 'FLOAT'
+        ng.links.new(n_cmp.outputs["Result"], n_sw_w.inputs["Switch"])
+        ng.links.new(best_w, n_sw_w.inputs["False"])
+        ng.links.new(n_attr.outputs["Attribute"], n_sw_w.inputs["True"])
+        best_w = n_sw_w.outputs["Output"]
+
+        n_idx = ng.nodes.new('FunctionNodeInputInt')
+        n_idx.integer = int(vg_idx)
+
+        n_sw_i = ng.nodes.new('GeometryNodeSwitch')
+        n_sw_i.input_type = 'INT'
+        ng.links.new(n_cmp.outputs["Result"], n_sw_i.inputs["Switch"])
+        ng.links.new(best_i, n_sw_i.inputs["False"])
+        ng.links.new(n_idx.outputs[0], n_sw_i.inputs["True"])
+        best_i = n_sw_i.outputs["Output"]
+
+    n_store = ng.nodes.new('GeometryNodeStoreNamedAttribute')
+    n_store.data_type = 'INT'
+    n_store.domain = 'POINT'
+    n_store.inputs["Name"].default_value = scene_graph.VG_BRIDGE_ATTR
+    ng.links.new(nin.outputs["Geometry"], n_store.inputs["Geometry"])
+    ng.links.new(best_i, n_store.inputs["Value"])
+    ng.links.new(n_store.outputs["Geometry"], nout.inputs["Geometry"])
+    return ng
+
+
+def _prune_unused_vg_bridge_trees() -> None:
+    if not hasattr(bpy.data, "node_groups"):
+        return
+    for ng in list(bpy.data.node_groups):
+        if ng.get(VG_BRIDGE_SIG_PROP) is not None and ng.users == 0:
+            bpy.data.node_groups.remove(ng)
+
+
+def sync_gp_vg_bridges(force: bool = False) -> bool:
+    """Keep transient GPv3 Geometry Nodes vertex-group bridges in sync."""
+    global _syncing_vg_bridge
+    if _syncing_vg_bridge or not (hasattr(bpy.data, "objects") and hasattr(bpy.data, "node_groups")):
+        return False
+    if not _needs_gp_vg_sync(force=force):
+        return False
+    _syncing_vg_bridge = True
+    changed = False
+    try:
+        active = force or _openbrush_active()
+        for ob in bpy.data.objects:
+            if not _is_editable_gp_v3(ob):
+                continue
+            sig = _gp_vg_sig(ob) if active else ()
+            mod = _find_vg_bridge_mod(ob)
+            if not sig:
+                if mod is not None:
+                    ob.modifiers.remove(mod)
+                    changed = True
+                continue
+            if mod is None:
+                mod = ob.modifiers.new(VG_BRIDGE_MOD_NAME, 'NODES')
+                changed = True
+            if not mod.show_viewport:
+                mod.show_viewport = True
+                changed = True
+            if not mod.show_render:
+                mod.show_render = True
+                changed = True
+            if not mod.show_in_editmode:
+                mod.show_in_editmode = True
+                changed = True
+            mod.show_expanded = False
+            if hasattr(mod, "use_pin_to_last"):
+                mod.use_pin_to_last = True
+            target_ng = _get_or_create_vg_bridge_tree(sig)
+            if mod.node_group != target_ng:
+                mod.node_group = target_ng
+                changed = True
+            if mod != ob.modifiers[-1]:
+                ob.modifiers.move(list(ob.modifiers).index(mod), len(ob.modifiers) - 1)
+                changed = True
+        _prune_unused_vg_bridge_trees()
+    finally:
+        _syncing_vg_bridge = False
+    return changed
+
+
+def remove_gp_vg_bridges() -> None:
+    """Remove transient GPv3 vertex-group bridge modifiers and unused node groups."""
+    global _syncing_vg_bridge
+    if _syncing_vg_bridge or not (hasattr(bpy.data, "objects") and hasattr(bpy.data, "node_groups")):
+        return
+    _syncing_vg_bridge = True
+    try:
+        for ob in bpy.data.objects:
+            if not _is_editable_gp_v3(ob):
+                continue
+            mod = _find_vg_bridge_mod(ob)
+            if mod is not None:
+                ob.modifiers.remove(mod)
+        _prune_unused_vg_bridge_trees()
+    finally:
+        _syncing_vg_bridge = False
+
+
+def _deferred_gp_vg_sync():
+    sync_gp_vg_bridges()
+    return None
+
+
+def _schedule_gp_vg_sync() -> None:
+    if not bpy.app.timers.is_registered(_deferred_gp_vg_sync):
+        bpy.app.timers.register(_deferred_gp_vg_sync, first_interval=0.0)
+
+
 def _deferred_viewport_gp_sync():
     sync_viewport_gp_all()
     return None
@@ -888,6 +1096,8 @@ def _view3d_draw_sync() -> None:
     view_layer = getattr(bpy.context, "view_layer", None)
     if _needs_viewport_gp_sync(space, scene, view_layer):
         _schedule_viewport_gp_sync()
+    if _needs_gp_vg_sync():
+        _schedule_gp_vg_sync()
 
 
 def _subscribe_viewport_gp_msgbus() -> None:
@@ -905,6 +1115,13 @@ def _subscribe_viewport_gp_msgbus() -> None:
             owner=_MSGBUS_OWNER,
             args=(),
             notify=sync_viewport_gp_all,
+        )
+    if hasattr(bpy.types, "VertexGroup"):
+        bpy.msgbus.subscribe_rna(
+            key=(bpy.types.VertexGroup, "name"),
+            owner=_MSGBUS_OWNER,
+            args=(),
+            notify=_schedule_gp_vg_sync,
         )
 
 
@@ -940,26 +1157,35 @@ def restore_gp_overlay(_dummy=None):
 
 
 @persistent
+def _on_render_pre(_scene=None, _depsgraph=None):
+    sync_gp_vg_bridges()
+
+
+@persistent
 def _on_load_post(_dummy=None):
     restore_gp_overlay()
     _subscribe_viewport_gp_msgbus()
     sync_viewport_gp_all()
+    sync_gp_vg_bridges()
 
 
 @persistent
 def _on_save_pre(_dummy=None):
     restore_suppressed_viewport_gp(redraw=False)
+    remove_gp_vg_bridges()
 
 
 @persistent
 def _on_save_post(_dummy=None):
     sync_viewport_gp_all()
+    sync_gp_vg_bridges()
 
 
 def _startup_sync():
     restore_gp_overlay()
     _subscribe_viewport_gp_msgbus()
     sync_viewport_gp_all()
+    sync_gp_vg_bridges()
     return None
 
 
@@ -973,6 +1199,9 @@ def register():
         handlers.frame_change_post.append(_on_frame_change)
     if _on_load_pre not in handlers.load_pre:
         handlers.load_pre.append(_on_load_pre)
+    render_pre = getattr(handlers, "render_pre", None)
+    if render_pre is not None and _on_render_pre not in render_pre:
+        render_pre.append(_on_render_pre)
     handlers.load_post.append(_on_load_post)
     handlers.save_pre.append(_on_save_pre)
     handlers.save_post.append(_on_save_post)
@@ -992,17 +1221,23 @@ def unregister():
         bpy.app.timers.unregister(_startup_sync)
     if bpy.app.timers.is_registered(_deferred_viewport_gp_sync):
         bpy.app.timers.unregister(_deferred_viewport_gp_sync)
+    if bpy.app.timers.is_registered(_deferred_gp_vg_sync):
+        bpy.app.timers.unregister(_deferred_gp_vg_sync)
     if bpy.app.timers.is_registered(_monitor_suspended):
         bpy.app.timers.unregister(_monitor_suspended)
     handlers = bpy.app.handlers
-    for lst, fn in (
+    handler_pairs = [
         (handlers.depsgraph_update_post, _on_depsgraph_update),
         (handlers.frame_change_post, _on_frame_change),
         (handlers.load_pre, _on_load_pre),
         (handlers.load_post, _on_load_post),
         (handlers.save_pre, _on_save_pre),
         (handlers.save_post, _on_save_post),
-    ):
+    ]
+    render_pre = getattr(handlers, "render_pre", None)
+    if render_pre is not None:
+        handler_pairs.append((render_pre, _on_render_pre))
+    for lst, fn in handler_pairs:
         while fn in lst:
             lst.remove(fn)
     bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
@@ -1011,5 +1246,6 @@ def unregister():
         _draw_handler = None
     _clear_viewports()
     restore_suppressed_viewport_gp(redraw=True)
+    remove_gp_vg_bridges()
     bpy.utils.unregister_class(OpenBrushRenderEngine)
     renderer_mod.shutdown()

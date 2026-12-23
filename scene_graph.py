@@ -14,6 +14,7 @@ import numpy as np
 
 GEOM_TYPES = {'MESH', 'SURFACE', 'FONT', 'META'}
 GP_TYPES = {'GPENCIL', 'GREASEPENCIL'}
+VG_BRIDGE_ATTR = "__openbrush_vg_brush"
 CATMULL_ROM, POLY, BEZIER, NURBS = 0, 1, 2, 3
 TINY = 1e-6  # see gpencil_suppress()
 DEFAULT_COLOR = (0.8, 0.8, 0.8)
@@ -595,6 +596,67 @@ def _gp_material(ob, index: int, cache: dict):
     return m
 
 
+def gp_vg_brush_entries(ob) -> list[tuple[int, str, str]]:
+    """Return ``(vg_index, vg_name, canonical_brush_name)`` for GP vertex groups matching a brush."""
+    vgs = getattr(ob, "vertex_groups", None)
+    if not vgs:
+        return []
+    from . import strokes
+
+    out = []
+    for vg in vgs:
+        brush = strokes.match_brush_name(vg.name)
+        if brush is not None:
+            out.append((int(vg.index), str(vg.name), brush))
+    return out
+
+
+def _finalize_brush_indices(eval_idx: np.ndarray, vg_brushes: dict[int, str]):
+    if len(eval_idx) == 0:
+        return None, None
+    first = int(eval_idx[0])
+    if (eval_idx == first).all():
+        return (vg_brushes.get(first) if first >= 0 else None), None
+    return None, tuple(vg_brushes.get(int(v)) if v >= 0 else None for v in eval_idx.tolist())
+
+
+def _resample_point_brushes(
+    bidx: np.ndarray,
+    kind: int,
+    cyclic: bool,
+    res: int,
+    eval_len: int,
+    vg_brushes: dict[int, str],
+):
+    m = len(bidx)
+    if m == 0 or (bidx == bidx[0]).all():
+        return _finalize_brush_indices(bidx[:1] if m else bidx, vg_brushes)
+    if kind == POLY or eval_len == m:
+        eval_idx = bidx
+    elif kind in (CATMULL_ROM, BEZIER) and m >= 2:
+        n_seg = m if cyclic else m - 1
+        segs = np.arange(n_seg, dtype=np.int32)[:, None]
+        k = np.arange(res, dtype=np.int32)[None, :]
+        src = np.where(2 * k < res, segs, (segs + 1) % m).ravel()
+        if not cyclic:
+            src = np.concatenate((src, np.array([m - 1], dtype=np.int32)))
+        if len(src) == eval_len:
+            eval_idx = bidx[src]
+        elif cyclic:
+            src = np.rint(np.linspace(0.0, float(m), eval_len, endpoint=False)).astype(np.int32) % m
+            eval_idx = bidx[src]
+        else:
+            src = np.clip(np.rint(np.linspace(0.0, float(m - 1), eval_len)).astype(np.int32), 0, m - 1)
+            eval_idx = bidx[src]
+    elif cyclic:
+        src = np.rint(np.linspace(0.0, float(m), eval_len, endpoint=False)).astype(np.int32) % m
+        eval_idx = bidx[src]
+    else:
+        src = np.clip(np.rint(np.linspace(0.0, float(m - 1), eval_len)).astype(np.int32), 0, m - 1)
+        eval_idx = bidx[src]
+    return _finalize_brush_indices(eval_idx, vg_brushes)
+
+
 def _gp_stroke(mat, P, radius, alpha, vcolor, **kw):
     base = np.array(mat.color, dtype=np.float64)
     mix = vcolor[:, 3:4]
@@ -612,6 +674,8 @@ def _gp_stroke(mat, P, radius, alpha, vcolor, **kw):
         fill_group=0,
         fill_color=np.array(mat.fill_color[:3], dtype=np.float64),
         fill_alpha=float(mat.fill_color[3]),
+        brush=None,
+        point_brushes=None,
     )
     s.__dict__.update(kw)
     return s
@@ -631,6 +695,8 @@ def _legacy_gp_strokes(ob, layer, M, opacity):
     if frame is None:
         return []
     data, cache, out = ob.data, {}, []
+    entries = gp_vg_brush_entries(ob)
+    vg_brushes = {idx: bname for idx, _name, bname in entries}
     tint, tk = np.array(layer.tint_color, dtype=np.float64), float(layer.tint_factor)
     screen = data.stroke_thickness_space == 'SCREENSPACE'
     scale = _scale(M)
@@ -658,6 +724,23 @@ def _legacy_gp_strokes(ob, layer, M, opacity):
         fc = np.array(s.vertex_color_fill, dtype=np.float64)
         fc[3] *= layer.vertex_paint_opacity
         fill_color, fill_alpha = _mix_fill(mat, fc, opacity)
+        s_brush = None
+        s_pbrushes = None
+        if vg_brushes and hasattr(s.points, "weight_get"):
+            bidx = np.full(n, -1, dtype=np.int32)
+            for i in range(n):
+                best_w = 0.0
+                best_i = -1
+                for vg_idx in vg_brushes:
+                    try:
+                        w = float(s.points.weight_get(vertex_group_index=vg_idx, point_index=i))
+                    except RuntimeError:
+                        continue
+                    if w > best_w:
+                        best_w = w
+                        best_i = vg_idx
+                bidx[i] = best_i
+            s_brush, s_pbrushes = _finalize_brush_indices(bidx, vg_brushes)
         st = _gp_stroke(
             mat,
             co.reshape(-1, 3).astype(np.float64) @ M[:3, :3].T + M[:3, 3],
@@ -669,6 +752,8 @@ def _legacy_gp_strokes(ob, layer, M, opacity):
             show_fill=mat.show_fill and not s.is_nofill_stroke,
             fill_color=fill_color * (1.0 - tk) + tint * tk,
             fill_alpha=fill_alpha,
+            brush=s_brush,
+            point_brushes=s_pbrushes,
         )
         st.color = st.color * (1.0 - tk) + tint * tk
         out.append(st)
@@ -713,7 +798,33 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
     per_curve = _per_curve_visibility()
     hidden = _attr(at, "hide_stroke", nc, 0).astype(bool)
     fill_id = _attr(at, "fill_id", nc, 0).astype(int)
-    if (kinds != POLY).any():
+    entries = gp_vg_brush_entries(ob)
+    vg_brushes = {idx: bname for idx, _name, bname in entries}
+    brush_idx = None
+    if vg_brushes:
+        bridge_attr = at.get(VG_BRIDGE_ATTR)
+        if bridge_attr is not None and bridge_attr.data_type == 'INT' and len(bridge_attr.data) == n:
+            brush_idx = np.empty(n, dtype=np.int32)
+            bridge_attr.data.foreach_get("value", brush_idx)
+        else:
+            best_w = np.zeros(n, dtype=np.float32)
+            best_i = np.full(n, -1, dtype=np.int32)
+            found = False
+            for vg_idx, vg_name, _bname in entries:
+                va = at.get(vg_name)
+                if va is None or va.data_type != 'FLOAT' or len(va.data) != n:
+                    continue
+                found = True
+                wbuf = np.empty(n, dtype=np.float32)
+                va.data.foreach_get("value", wbuf)
+                mask = wbuf > best_w
+                if mask.any():
+                    best_w[mask] = wbuf[mask]
+                    best_i[mask] = vg_idx
+            if found:
+                brush_idx = best_i
+    has_non_poly = bool((kinds != POLY).any())
+    if has_non_poly:
         hl = _attr(at, "handle_left", n, (0.0, 0.0, 0.0))
         hr = _attr(at, "handle_right", n, (0.0, 0.0, 0.0))
         res = np.maximum(_attr(at, "resolution", nc, 12), 1).astype(int)
@@ -728,12 +839,17 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
         if b <= a or mat.hide:
             continue
         rows = np.concatenate((P[a:b], radius[a:b, None], alpha[a:b, None], vcol[a:b]), axis=1)
+        used_kind = POLY
+        c_res = int(res[c]) if has_non_poly else 1
         if kinds[c] == CATMULL_ROM:
-            rows = _catmull_rom(rows, bool(cyclic[c]), int(res[c]))
+            rows = _catmull_rom(rows, bool(cyclic[c]), c_res)
+            used_kind = CATMULL_ROM
         elif kinds[c] == BEZIER and "handle_left" in at:
-            rows = _bezier(rows, hl[a:b], hr[a:b], bool(cyclic[c]), int(res[c]))
+            rows = _bezier(rows, hl[a:b], hr[a:b], bool(cyclic[c]), c_res)
+            used_kind = BEZIER
         elif kinds[c] == NURBS:
-            rows = _nurbs(rows, weights[a:b], int(order[c]), int(knots[c]), bool(cyclic[c]), int(res[c]))
+            rows = _nurbs(rows, weights[a:b], int(order[c]), int(knots[c]), bool(cyclic[c]), c_res)
+            used_kind = NURBS
         fill_color, fill_alpha = _mix_fill(mat, fcol[c], opacity * falpha[c])
         kw = {}
         if per_curve:
@@ -742,6 +858,12 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
                 "show_fill": bool(fill_id[c] != 0),
                 "fill_group": int(fill_id[c]),
             }
+        if brush_idx is not None:
+            s_brush, s_pbrushes = _resample_point_brushes(
+                brush_idx[a:b], used_kind, bool(cyclic[c]), c_res, len(rows), vg_brushes
+            )
+            kw["brush"] = s_brush
+            kw["point_brushes"] = s_pbrushes
         out.append(_gp_stroke(
             mat,
             rows[:, :3] @ L[:3, :3].T + L[:3, 3],

@@ -13,7 +13,7 @@ import bpy
 import numpy as np
 from bpy.types import AddonPreferences, Operator, Panel
 
-from . import scene_graph, strokes
+from . import engine, scene_graph, strokes
 from .engine import frame_settings
 from .properties import BRUSH_ITEMS, SHADER_ITEMS
 from .renderer import has_wgpu
@@ -178,28 +178,33 @@ class OPENBRUSH_OT_bake_strokes(Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        depsgraph = context.evaluated_depsgraph_get()
-        scene = context.scene
-        st = frame_settings(scene)
-        selected = {ob.name_full for ob in context.selected_objects}
-        if not selected:
-            self.report({'WARNING'}, "Select one or more Curve or Grease Pencil objects")
-            return {'CANCELLED'}
+        if engine.sync_gp_vg_bridges(force=True):
+            context.view_layer.update()
+        try:
+            depsgraph = context.evaluated_depsgraph_get()
+            scene = context.scene
+            st = frame_settings(scene)
+            selected = {ob.name_full for ob in context.selected_objects}
+            if not selected:
+                self.report({'WARNING'}, "Select one or more Curve or Grease Pencil objects")
+                return {'CANCELLED'}
 
-        r = scene.render
-        cam_obj = scene.camera
-        if cam_obj is not None:
-            cam = scene_graph.render_camera(
-                scene, depsgraph, cam_obj.evaluated_get(depsgraph),
-                max(1, r.resolution_x), max(1, r.resolution_y), st.scene_scale,
-            )
-        else:
-            import numpy as _np
-            view_b = _np.eye(4, dtype=_np.float64)
-            proj_gl = _np.eye(4, dtype=_np.float64)
-            cam = scene_graph._build_camera(view_b, proj_gl, 1280, 720, st.scene_scale)
+            r = scene.render
+            cam_obj = scene.camera
+            if cam_obj is not None:
+                cam = scene_graph.render_camera(
+                    scene, depsgraph, cam_obj.evaluated_get(depsgraph),
+                    max(1, r.resolution_x), max(1, r.resolution_y), st.scene_scale,
+                )
+            else:
+                import numpy as _np
+                view_b = _np.eye(4, dtype=_np.float64)
+                proj_gl = _np.eye(4, dtype=_np.float64)
+                cam = scene_graph._build_camera(view_b, proj_gl, 1280, 720, st.scene_scale)
 
-        capture = scene_graph.capture_scene(depsgraph, st, use_gpencil=True)
+            capture = scene_graph.capture_scene(depsgraph, st, use_gpencil=True)
+        finally:
+            engine.sync_gp_vg_bridges()
         capture.meshes = []
         capture.curves = [c for c in capture.curves if c.name in selected or any(c.name == ob.name for ob in context.selected_objects)]
         capture.gpencil = [g for g in capture.gpencil if g.name in selected or any(g.name == ob.name for ob in context.selected_objects)]

@@ -109,6 +109,52 @@ def stroke_brush_descriptors() -> List[BrushDescriptor]:
     return sorted(by_name.values(), key=lambda d: d.durable_name.lower())
 
 
+_BRUSH_NAME_INDEX: Optional[Tuple[dict, dict, dict]] = None
+
+
+def _brush_name_index() -> Tuple[dict, dict, dict]:
+    global _BRUSH_NAME_INDEX
+    if _BRUSH_NAME_INDEX is None:
+        exact = {}
+        lower = {}
+        compact = {}
+        ambiguous_compact = set()
+        for desc in stroke_brush_descriptors():
+            name = desc.durable_name
+            exact[name] = name
+            low = name.lower()
+            lower.setdefault(low, name)
+            comp = low.replace(" ", "")
+            if comp in ambiguous_compact:
+                continue
+            existing = compact.get(comp)
+            if existing is None:
+                compact[comp] = name
+            elif existing != name:
+                del compact[comp]
+                ambiguous_compact.add(comp)
+        _BRUSH_NAME_INDEX = (exact, lower, compact)
+    return _BRUSH_NAME_INDEX
+
+
+def match_brush_name(name: Optional[str]) -> Optional[str]:
+    """Return the canonical stroke brush durable name matching ``name``, or None."""
+    if not name:
+        return None
+    s = str(name)
+    exact, lower, compact = _brush_name_index()
+    hit = exact.get(s)
+    if hit is not None:
+        return hit
+    low = s.strip().lower()
+    if not low:
+        return None
+    hit = lower.get(low)
+    if hit is not None:
+        return hit
+    return compact.get(low.replace(" ", ""))
+
+
 def resolve_descriptor(name_or_guid: Optional[str]) -> BrushDescriptor:
     """Resolve a brush durable name or GUID, defaulting to Ink."""
     _ensure_catalog()
@@ -950,12 +996,78 @@ def _curve_items(curve, cam, st, idx: int) -> List[DrawItem]:
     )
 
 
+def _split_stroke_by_brush(
+    pts: np.ndarray,
+    radii: np.ndarray,
+    alphas: np.ndarray,
+    point_brushes: Sequence[Optional[str]],
+    default_brush: str,
+    cyclic: bool,
+):
+    """Split a polyline into contiguous runs per effective brush with midpoint continuity."""
+    eff = [b if b is not None else default_brush for b in point_brushes]
+    n = len(eff)
+    if n == 0:
+        return []
+    first = eff[0]
+    if all(b == first for b in eff):
+        return [(pts, radii, alphas, first, cyclic)]
+
+    if cyclic and eff[0] == eff[-1]:
+        rot = next(i for i in range(1, n) if eff[i] != eff[0])
+        pts = np.roll(pts, -rot, axis=0)
+        radii = np.roll(radii, -rot, axis=0)
+        alphas = np.roll(alphas, -rot, axis=0)
+        eff = eff[rot:] + eff[:rot]
+
+    runs = []
+    start = 0
+    for i in range(1, n):
+        if eff[i] != eff[start]:
+            runs.append((start, i, eff[start]))
+            start = i
+    runs.append((start, n, eff[start]))
+
+    out = []
+    for start, end, brush_name in runs:
+        p = pts[start:end]
+        r = radii[start:end]
+        a = alphas[start:end]
+        p_parts = []
+        r_parts = []
+        a_parts = []
+        if start > 0:
+            p_parts.append((0.5 * (pts[start - 1] + pts[start]))[None, :])
+            r_parts.append(np.array([0.5 * (radii[start - 1] + radii[start])], dtype=radii.dtype))
+            a_parts.append(np.array([0.5 * (alphas[start - 1] + alphas[start])], dtype=alphas.dtype))
+        elif cyclic:
+            p_parts.append((0.5 * (pts[n - 1] + pts[0]))[None, :])
+            r_parts.append(np.array([0.5 * (radii[n - 1] + radii[0])], dtype=radii.dtype))
+            a_parts.append(np.array([0.5 * (alphas[n - 1] + alphas[0])], dtype=alphas.dtype))
+        p_parts.append(p)
+        r_parts.append(r)
+        a_parts.append(a)
+        if end < n:
+            p_parts.append((0.5 * (pts[end - 1] + pts[end]))[None, :])
+            r_parts.append(np.array([0.5 * (radii[end - 1] + radii[end])], dtype=radii.dtype))
+            a_parts.append(np.array([0.5 * (alphas[end - 1] + alphas[end])], dtype=alphas.dtype))
+        elif cyclic:
+            p_parts.append((0.5 * (pts[n - 1] + pts[0]))[None, :])
+            r_parts.append(np.array([0.5 * (radii[n - 1] + radii[0])], dtype=radii.dtype))
+            a_parts.append(np.array([0.5 * (alphas[n - 1] + alphas[0])], dtype=alphas.dtype))
+        out.append((
+            np.concatenate(p_parts, axis=0),
+            np.concatenate(r_parts, axis=0),
+            np.concatenate(a_parts, axis=0),
+            brush_name,
+            False,
+        ))
+    return out
+
+
 def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]:
     mat = stroke.mat
     if mat.stroke_holdout:
-        return []
-    alpha = float(np.clip(stroke.alpha.mean(), 0.0, 1.0)) if len(stroke.alpha) else 0.0
-    if alpha <= 0.004:
         return []
     if len(stroke.P) < 2:
         return []
@@ -967,12 +1079,63 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
     else:
         radii_b = stroke.radius
 
-    brush_name = st.gp_brush if mat.brush == 'SCENE' else mat.brush
+    default_brush = st.gp_brush if mat.brush == 'SCENE' else mat.brush
     size_scale = float(st.gp_size_scale) * float(mat.size_scale)
     if mat.use_color and mat.color_override is not None:
         color_srgb = linear_to_srgb_rgb(mat.color_override[:3])
     else:
         color_srgb = linear_to_srgb_rgb(stroke.color[:3])
+
+    point_brushes = getattr(stroke, "point_brushes", None)
+    stroke_brush = getattr(stroke, "brush", None)
+    if point_brushes is not None and len(point_brushes) == len(stroke.P):
+        runs = _split_stroke_by_brush(
+            stroke.P, radii_b, stroke.alpha, point_brushes, default_brush, stroke.cyclic
+        )
+        if len(runs) == 1:
+            r_pts, r_rad, r_alpha, r_brush, r_cyc = runs[0]
+            alpha = float(np.clip(r_alpha.mean(), 0.0, 1.0)) if len(r_alpha) else 0.0
+            if alpha <= 0.004:
+                return []
+            seed = _stable_seed(st.seed, st.boil_frame, "gp", obj_name, idx)
+            return polyline_to_draw_items(
+                r_pts,
+                r_rad,
+                color_srgb,
+                alpha,
+                r_brush,
+                size_scale,
+                st.scene_scale,
+                seed,
+                cam,
+                cyclic=r_cyc,
+            )
+        items: List[DrawItem] = []
+        for ri, (r_pts, r_rad, r_alpha, r_brush, r_cyc) in enumerate(runs):
+            a_mean = float(np.clip(r_alpha.mean(), 0.0, 1.0)) if len(r_alpha) else 0.0
+            if a_mean <= 0.004 or len(r_pts) < 2:
+                continue
+            seed = _stable_seed(st.seed, st.boil_frame, "gp", obj_name, idx, ri, r_brush)
+            items.extend(
+                polyline_to_draw_items(
+                    r_pts,
+                    r_rad,
+                    color_srgb,
+                    a_mean,
+                    r_brush,
+                    size_scale,
+                    st.scene_scale,
+                    seed,
+                    cam,
+                    cyclic=r_cyc,
+                )
+            )
+        return items
+
+    alpha = float(np.clip(stroke.alpha.mean(), 0.0, 1.0)) if len(stroke.alpha) else 0.0
+    if alpha <= 0.004:
+        return []
+    brush_name = stroke_brush if stroke_brush else default_brush
     seed = _stable_seed(st.seed, st.boil_frame, "gp", obj_name, idx)
     return polyline_to_draw_items(
         stroke.P,

@@ -88,6 +88,15 @@ scene-linear premultiplied RGBA + optional Depth (meters) -> engine.py
   Pencil preview active in Wireframe, Solid, and Material Preview and restoring
   it on mode/engine switches, save (`save_pre`/`save_post`), and add-on
   unregister.
+- Grease Pencil vertex groups whose names match an Open Brush stroke brush
+  override the brush for vertices in that group (highest weight wins, ties
+  broken by earlier vertex-group index). Mixed strokes are split into
+  contiguous runs joined at midpoints; unassigned vertices keep the
+  material/scene brush. Legacy `GPENCIL` reads weights via
+  `stroke.points.weight_get`, while `GREASEPENCIL` v3 uses a transient
+  pinned-to-last Geometry Nodes modifier (`.OpenBrush_VG`) that writes the
+  winning group index to `__openbrush_vg_brush` and is stripped on `save_pre`,
+  engine switch, and add-on unregister.
 
 ## Color Management
 

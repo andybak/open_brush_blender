@@ -623,6 +623,74 @@ class PNGAndPreferencesTest(unittest.TestCase):
         ob_vp2.gp_blender_rendering = True
         space2.show_object_viewport_grease_pencil = True
 
+    def test_gpencil_vertex_group_brushes(self):
+        sc = empty_scene()
+        sc.openbrush.gp_brush = "Ink"
+        sc.openbrush.use_gpencil = True
+        bpy.ops.object.grease_pencil_add(type='EMPTY')
+        ob = bpy.context.active_object
+        ob.name = "GP_VG_Test"
+        layer = ob.data.layers[0]
+        frame = layer.current_frame()
+        drawing = frame.drawing
+        drawing.add_strokes([6])
+        s = drawing.strokes[0]
+        for i in range(6):
+            s.points[i].position = (i * 0.25 - 0.6, 0.0, 0.0)
+            s.points[i].radius = 0.05
+        # Keep as POLY so point mapping is 1:1
+        if "curve_type" in drawing.attributes:
+            drawing.attributes["curve_type"].data[0].value = 1
+
+        ob.vertex_groups.new(name="OilPaint")
+        ob.vertex_groups.new(name="Plasma")
+        ob.vertex_groups.new(name="NotABrush")
+        # Overlapping vertex 2: Plasma (0.8) beats OilPaint (0.3)
+        drawing.set_vertex_weights("OilPaint", [0, 1, 2], [1.0, 0.7, 0.3])
+        drawing.set_vertex_weights("Plasma", [2, 3], [0.8, 0.9])
+        drawing.set_vertex_weights("NotABrush", [4, 5], [1.0, 1.0])
+
+        addon.engine.sync_gp_vg_bridges()
+        bpy.context.view_layer.update()
+        self.assertIn(addon.engine.VG_BRIDGE_MOD_NAME, [m.name for m in ob.modifiers])
+
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        st = addon.engine.frame_settings(sc)
+        cap = addon.scene_graph.capture_scene(depsgraph, st, use_gpencil=True)
+        self.assertEqual(len(cap.gpencil), 1)
+        gp_stroke = cap.gpencil[0].layers[0][0]
+        self.assertEqual(
+            gp_stroke.point_brushes,
+            ("OilPaint", "OilPaint", "Plasma", "Plasma", None, None),
+        )
+
+        cam = addon.scene_graph.render_camera(
+            sc, depsgraph, sc.camera.evaluated_get(depsgraph), 256, 160, st.scene_scale
+        )
+        _depth, draw_items = addon.strokes.build_draw_items(cap, cam, st)
+        self.assertEqual(
+            [it.descriptor.durable_name for it in draw_items if it.descriptor is not None],
+            ["OilPaint", "Plasma", "Ink"],
+        )
+
+        # Save strips the transient modifier and node group; save_post restores it
+        blend_path = os.path.join(TMP, "gp_vg_clean.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+        self.assertIn(addon.engine.VG_BRIDGE_MOD_NAME, [m.name for m in ob.modifiers])
+
+        addon.unregister()
+        try:
+            self.assertNotIn(addon.engine.VG_BRIDGE_MOD_NAME, [m.name for m in ob.modifiers])
+            self.assertFalse(any(ng.get(addon.engine.VG_BRIDGE_SIG_PROP) is not None for ng in bpy.data.node_groups))
+        finally:
+            addon.register()
+
+        # Re-open saved file: transient modifier was not persisted in the .blend
+        bpy.ops.wm.open_mainfile(filepath=blend_path)
+        ob2 = bpy.data.objects["GP_VG_Test"]
+        self.assertNotIn(addon.engine.VG_BRIDGE_MOD_NAME, [m.name for m in ob2.modifiers])
+        self.assertFalse(any(ng.get(addon.engine.VG_BRIDGE_SIG_PROP) is not None for ng in bpy.data.node_groups))
+
 
 if __name__ == "__main__":
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
