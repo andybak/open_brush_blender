@@ -134,6 +134,29 @@ class RenderEngineTest(unittest.TestCase):
         self.assertEqual(b.shape, (180, 320, 4))
         self.assertTrue(np.isfinite(b).all())
 
+    def test_imported_sky(self):
+        sc = empty_scene()
+        sc.world = bpy.data.worlds.new("Gradient")
+        if bpy.app.version < (5, 0, 0):
+            sc.world.use_nodes = True
+        nodes = sc.world.node_tree.nodes
+        axis = nodes.new("ShaderNodeVectorMath")
+        axis["open_brush_sky_axis"] = True
+        axis.inputs[1].default_value = (0, 0, 1)
+        ramp = nodes.new("ShaderNodeValToRGB")
+        ramp["open_brush_sky_ramp"] = True
+        sky = render("perspective_sky")
+        self.assertGreater(sky[-1, 128, 0], sky[0, 128, 0] + 0.2)
+        sc.camera.data.type = 'ORTHO'
+        np.testing.assert_allclose(render("horizon")[:, :, :3], 0.5, atol=0.01)
+        axis.inputs[1].default_value = (0, 1, 0)
+        np.testing.assert_allclose(render("tilted_sky")[:, :, :3], 1.0, atol=0.01)
+        sc.openbrush.use_imported_sky = False
+        self.assertBg(render("flat"))
+        sc.openbrush.use_imported_sky = True
+        sc.render.film_transparent = True
+        np.testing.assert_allclose(render("no_sky"), 0.0, atol=0.01)
+
     def test_transparent(self):
         sc = small()
         sc.render.film_transparent = True

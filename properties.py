@@ -134,6 +134,11 @@ class OpenBrushSettings(PropertyGroup):
         min=0,
         description="Deterministic seed for randomized brush strokes (spray, particles, etc.)",
     )
+    use_imported_sky: BoolProperty(
+        name="Use Imported Sky",
+        default=True,
+        description="Use the imported Open Brush World gradient as the background",
+    )
     background_color: FloatVectorProperty(
         name="Background",
         subtype='COLOR',

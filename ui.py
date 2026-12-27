@@ -301,7 +301,12 @@ class OPENBRUSH_PT_render(_RenderPanel, Panel):
         col.prop(st, "seed")
         sub = col.column()
         sub.active = not scene.render.film_transparent
-        sub.prop(st, "background_color")
+        if engine.imported_sky(scene):
+            sub.prop(st, "use_imported_sky")
+            if not st.use_imported_sky:
+                sub.prop(st, "background_color")
+        else:
+            sub.prop(st, "background_color")
         col.prop(scene.render, "film_transparent", text="Transparent")
         col.separator()
         col.operator(OPENBRUSH_OT_bake_strokes.bl_idname, icon='MESH_DATA')

@@ -335,10 +335,27 @@ class Cancelled(Exception):
     pass
 
 
+def imported_sky(scene):
+    """Snapshot the importer's World nodes before handing the frame to wgpu."""
+    world = getattr(scene, "world", None)
+    if not world or not world.node_tree:
+        return None
+    nodes = world.node_tree.nodes
+    axis = next((n for n in nodes if n.type == 'VECT_MATH' and n.get("open_brush_sky_axis")), None)
+    ramp = next((n for n in nodes if n.type == 'VALTORGB' and n.get("open_brush_sky_ramp")), None)
+    if axis is None or ramp is None:
+        return None
+    stops = tuple(tuple(ramp.color_ramp.evaluate(i / 8)) for i in range(9))
+    return tuple(axis.inputs[1].default_value), stops
+
+
 def frame_settings(scene):
     """Snapshot scene.openbrush plus timing and film transparency."""
     st = scene_graph.snapshot(scene.openbrush)
     st.transparent = bool(scene.render.film_transparent)
+    st.sky = imported_sky(scene) if st.use_imported_sky and not st.transparent else None
+    if st.sky:
+        st.background_color = st.sky[1][4][:3]
     st.frame = int(scene.frame_current)
     fps = float(scene.render.fps) / max(float(scene.render.fps_base), 1e-6)
     elapsed = (st.frame - int(scene.frame_start)) / max(fps, 1e-6)

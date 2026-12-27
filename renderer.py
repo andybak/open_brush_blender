@@ -136,6 +136,46 @@ def srgb8_to_linear_premultiplied(rgba_u8: np.ndarray, transparent: bool) -> np.
     return out
 
 
+# Draw the sky before any brushes so additive and transparent passes blend
+# against the same colors as Blender's World. The importer's ramp has 9 stops.
+_SKY_SHADER = """
+struct Sky {
+    axis: vec4f,
+    projection: vec4f,
+    stops: array<vec4f, 9>,
+}
+@group(0) @binding(0) var<uniform> sky: Sky;
+struct Vertex {
+    @builtin(position) position: vec4f,
+    @location(0) ray: vec3f,
+}
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Vertex {
+    let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+    let ray = xy * sky.projection.xy + sky.projection.zw;
+    return Vertex(vec4f(xy, 1.0, 1.0), vec3f(ray, -1.0));
+}
+@fragment fn fs(v: Vertex) -> @location(0) vec4f {
+    let t = clamp(dot(normalize(v.ray), sky.axis.xyz) * 4.0 + 4.0, 0.0, 8.0);
+    let i = min(u32(t), 7u);
+    let rgb = mix(sky.stops[i].rgb, sky.stops[i+1u].rgb, t - f32(i));
+    let srgb = select(1.055 * pow(rgb, vec3f(1.0 / 2.4)) - 0.055, rgb * 12.92, rgb <= vec3f(0.0031308));
+    return vec4f(srgb, 1.0);
+}
+"""
+
+
+def _sky_uniforms(cam, sky):
+    axis, stops = sky
+    data = np.zeros((11, 4), dtype=np.float32)
+    data[0, :3] = cam.view_b[:3, :3] @ axis
+    # Orthographic rays are all parallel. Include lens shift for perspective.
+    if not cam.is_ortho:
+        p = cam.proj_wgpu
+        data[1] = (1 / p[0, 0], 1 / p[1, 1], p[0, 2] / p[0, 0], p[1, 2] / p[1, 1])
+    data[2:] = stops
+    return data
+
+
 class BlenderRenderer(_BaseRenderer):
     """Extended offscreen Renderer with resize, PNG fallback, depth readback, and occlusion."""
 
@@ -263,6 +303,23 @@ class BlenderRenderer(_BaseRenderer):
         result = (tex, view)
         self._texture_cache[key] = result
         return result
+
+    def _prepare_sky(self, uniforms):
+        if getattr(self, "_sky_buffer", None) is None:
+            module = self.device.create_shader_module(label="Open Brush sky", code=_SKY_SHADER)
+            self._sky_pipeline = self.device.create_render_pipeline(
+                layout="auto",
+                vertex={"module": module, "entry_point": "vs"},
+                fragment={"module": module, "entry_point": "fs", "targets": [{"format": "rgba8unorm"}]},
+                depth_stencil={"format": "depth32float", "depth_write_enabled": False, "depth_compare": "always"},
+            )
+            usage = self._wgpu.BufferUsage
+            self._sky_buffer = self.device.create_buffer(size=uniforms.nbytes, usage=usage.UNIFORM | usage.COPY_DST)
+            self._sky_group = self.device.create_bind_group(
+                layout=self._sky_pipeline.get_bind_group_layout(0),
+                entries=[{"binding": 0, "resource": {"buffer": self._sky_buffer, "size": uniforms.nbytes}}],
+            )
+        self.device.queue.write_buffer(self._sky_buffer, 0, uniforms)
 
     def _get_depth_only_pipeline(self):
         if self._depth_only_pipeline is None:
@@ -479,7 +536,10 @@ class BlenderRenderer(_BaseRenderer):
         background: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
         transparent: bool = False,
         want_depth: bool = False,
+        sky=None,
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        if sky is not None:
+            self._prepare_sky(sky)
         bg = tuple(float(v) for v in background)
         if len(bg) == 3:
             bg = bg + (1.0,)
@@ -542,6 +602,10 @@ class BlenderRenderer(_BaseRenderer):
                 depth_stencil_attachment=depth_attachment,
             )
             render_pass.set_viewport(0, 0, self.width, self.height, 0.0, 1.0)
+            if sky is not None:
+                render_pass.set_pipeline(self._sky_pipeline)
+                render_pass.set_bind_group(0, self._sky_group)
+                render_pass.draw(3)
             for pipeline, slot, tex_bg, nidx in depth_resources:
                 render_pass.set_bind_group(0, slot["frame_bg"])
                 render_pass.set_bind_group(1, slot["mat_bg"])
@@ -578,7 +642,7 @@ class BlenderRenderer(_BaseRenderer):
     def close(self) -> None:
         self._destroy_staging()
         self.__dict__.pop("_material_cache", None)
-        for attr in ("_color_texture", "_depth_texture", "_white_tex", "_neutral_normal_tex", "_frame_buffer"):
+        for attr in ("_color_texture", "_depth_texture", "_white_tex", "_neutral_normal_tex", "_frame_buffer", "_sky_buffer"):
             obj = getattr(self, attr, None)
             if obj is not None:
                 try:
@@ -691,6 +755,7 @@ def render_frame(
             cam.view_proj,
             time=float(st.shader_time),
             background=bg,
+            sky=_sky_uniforms(cam, st.sky) if not st.transparent and getattr(st, "sky", None) else None,
             transparent=bool(st.transparent),
             want_depth=want_depth,
         )

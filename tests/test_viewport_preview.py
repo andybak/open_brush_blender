@@ -179,6 +179,7 @@ def _make_openbrush_settings(**overrides):
         supersample=1,
         viewport_scale=0.75,
         viewport_material_preview=True,
+        use_imported_sky=True,
         seed=0,
         background_color=(0.05, 0.05, 0.06),
         mesh_surface='SHADER',
