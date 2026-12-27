@@ -29,6 +29,12 @@ Transform** in the Open Brush panel so AgX/Filmic do not alter brush colors.
 
 ## Features
 
+- **Imported .tilt sketches** use the same brush generator for Mesh and
+  Grease Pencil with the [Open Brush importer](https://github.com/icosa-foundation/blender-tilt-importer).
+  Choose **Open Brush** in the importer's Render Engine menu. Tagged brush
+  meshes use their indexed geometry and shader attributes directly, bypassing
+  generic mesh contours. Grease Pencil replays recorded pointer data and
+  caches view-independent stroke meshes between camera moves.
 - **100 vendored stroke-generating brushes** across QuadStrip, Flat, Thick,
   Tube, Spray, MidpointPlusLifetimeSpray, GeniusParticles, Hull, Slice, Square,
   and Tetra families, plus **74 WGSL shaders** (including multi-pass `Toon`,

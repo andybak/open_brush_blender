@@ -510,6 +510,60 @@ def _make_submesh_data(
     )
 
 
+# .tilt uses (x, z, y) in Blender coordinates. The renderer also reflects X.
+# Apply that reflection after brush generation to preserve pointer handedness.
+_TILT_MODEL = np.diag([-1., 1., 1., 1.])
+
+
+def _imported_brush_item(rec, scene_scale):
+    """Recover indexed brush geometry. Particle shaders use vertex_index % 4."""
+    data = rec.brush_data
+    matrix = data.matrix
+    swap = [0, 2, 1]
+    length = float(np.linalg.norm(matrix[:3, :3], axis=0).mean()) * scene_scale
+
+    def channel(name, default="Unspecified"):
+        values = data.channels.get(name)
+        if values is None:
+            return None
+        result = values.astype(np.float32)
+        semantic = data.semantics.get(name, default)
+        if semantic in ("Position", "Vector", "UnitlessVector"):
+            xyz = values[:, :3] @ matrix[:3, :3].T
+            if semantic == "Position":
+                xyz += matrix[:3, 3]
+            if semantic == "UnitlessVector":
+                xyz = _normalize_rows(xyz)
+            else:
+                xyz *= scene_scale
+            result[:, :3] = xyz[:, swap]
+        elif semantic == "XyIsUvZIsDistance":
+            result[:, 2] *= length
+        return result
+
+    def per_vertex(corners):
+        result = np.zeros((len(rec.V), corners.shape[-1]), dtype=np.float32)
+        result[rec.tris] = corners
+        return result
+
+    colors = data.channels["Col"].astype(np.float32)
+    rgb = np.maximum(colors[:, :3], 0.)
+    colors[:, :3] = np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * rgb ** (1 / 2.4) - 0.055)
+    normals = channel("normal_data")
+    if normals is None:
+        normals = per_vertex(rec.loop_normals)[:, swap]
+    uv0 = channel("texcoord0")
+    if uv0 is None and rec.loop_uvs is not None:
+        uv0 = per_vertex(rec.loop_uvs)
+    mesh = MeshData(
+        vertices=(rec.V[:, swap] * scene_scale).astype(np.float32),
+        triangles=rec.tris.copy(), layout=VertexLayout(bUseNormals=True, bUseColors=True),
+        colors=colors, normals=normals, tangents=channel("tangent", "UnitlessVector"),
+        uv0=uv0, uv1=channel("texcoord1"), uv2=channel("texcoord2"),
+    )
+    return DrawItem(mesh=mesh, descriptor=resolve_descriptor(data.guid), transform=_TILT_MODEL)
+
+
 def _mesh_surface_items(mesh_rec, st) -> List[DrawItem]:
     key = ("surface", float(st.scene_scale), st.mesh_surface, st.surface_shader)
     cache = _record_cache(mesh_rec)
@@ -520,6 +574,8 @@ def _mesh_surface_items(mesh_rec, st) -> List[DrawItem]:
 
 
 def _build_mesh_surface_items(mesh_rec, st) -> List[DrawItem]:
+    if getattr(mesh_rec, "brush_data", None) is not None:
+        return [_imported_brush_item(mesh_rec, st.scene_scale)]
     V_ob = blender_to_ob_points(mesh_rec.V, st.scene_scale)
     ln_ob = blender_to_ob_normals(mesh_rec.loop_normals.reshape(-1, 3)).reshape(
         mesh_rec.loop_normals.shape
@@ -1079,14 +1135,9 @@ def _split_stroke_by_brush(
     return out
 
 
-# .tilt uses (x, z, y) in Blender coordinates. The renderer also reflects X.
-# Apply that reflection after brush generation to preserve pointer handedness.
-_TILT_MODEL = np.diag([-1., 1., 1., 1.])
-
-
 def _recorded_items(stroke, desc, st, size_scale, color_srgb):
     rec = stroke.recorded
-    pts = stroke.P[:, [0, 2, 1]] * st.scene_scale
+    pts = rec.positions[:, [0, 2, 1]] * (st.scene_scale / 10.0)
     axes = stroke.orient[:, [0, 2, 1, 3, 5, 4]]
     rotations = [Quat.look_rotation(Vec3(*row[:3]), Vec3(*row[3:])) for row in axes.tolist()]
     scale = stroke.brush_scale * st.scene_scale / 10.0
@@ -1107,6 +1158,8 @@ def _recorded_items(stroke, desc, st, size_scale, color_srgb):
         return []
     if mesh is None:
         return []
+    # Compensate for the reflection, just as the Blender mesh importer does.
+    mesh.triangles = mesh.triangles[:, [0, 2, 1]].copy()
     return [DrawItem(mesh=mesh, descriptor=desc, transform=_TILT_MODEL)]
 
 
@@ -1247,7 +1300,8 @@ def build_draw_items(capture, cam, st, check=None, progress=None) -> Tuple[List[
                 depth_only_items.append(item)
             else:
                 draw_items.append(item)
-        draw_items.extend(_mesh_stroke_items(mrec, cam, st, check))
+        if getattr(mrec, "brush_data", None) is None:
+            draw_items.extend(_mesh_stroke_items(mrec, cam, st, check))
         done += 1
 
     for ci, curve in enumerate(capture.curves):

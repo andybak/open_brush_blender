@@ -169,6 +169,25 @@ def _face_material(ob, mesh, index: int):
 # Meshes
 # ======================================================================================
 
+def _capture_brush_attributes(mesh, M):
+    """Copy the importer's point-domain shader channels before releasing the mesh."""
+    guid = mesh.get("open_brush_guid")
+    if not guid or "Col" not in mesh.attributes:
+        return None
+    channels = {}
+    for name in ("Col", "texcoord0", "texcoord1", "texcoord2", "normal_data", "tangent"):
+        attr = mesh.attributes.get(name)
+        if attr is None or attr.domain != 'POINT' or attr.data_type not in _GET:
+            continue
+        width = _GET[attr.data_type][1]
+        if width >= 2:
+            channels[name] = _attr(mesh.attributes, name, len(mesh.vertices), (0.,) * width)
+    if "Col" not in channels or channels["Col"].shape[1] != 4:
+        return None
+    return SimpleNamespace(guid=guid, channels=channels, matrix=M.copy(),
+                           semantics=dict(mesh.get("open_brush_semantics", {})))
+
+
 def _capture_mesh(ob, M: np.ndarray, mat_cache: dict):
     try:
         mesh = ob.to_mesh()
@@ -277,6 +296,7 @@ def _capture_mesh(ob, M: np.ndarray, mat_cache: dict):
         return SimpleNamespace(
             name=ob.original.name,
             V=V,
+            brush_data=_capture_brush_attributes(mesh, M),
             tris=tris,
             tri_mat=tri_mat,
             loop_normals=loop_normals,
@@ -453,6 +473,7 @@ _GET = {
     'INT': ("value", 1, np.int32),
     'INT8': ("value", 1, np.int32),
     'BOOLEAN': ("value", 1, bool),
+    'FLOAT2': ("vector", 2, np.float32),
     'FLOAT_VECTOR': ("vector", 3, np.float32),
     'FLOAT_COLOR': ("color", 4, np.float32),
     'BYTE_COLOR': ("color", 4, np.float32),
@@ -834,6 +855,7 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
     replay = None
     if all("open_brush_" + name in at for name in ("size", "seed", "pressure", "radius", "time_ms", "alpha")):
         replay = SimpleNamespace(
+            positions=_attr(at, "open_brush_position", n, (np.nan,) * 3),
             sizes=_attr(at, "open_brush_size", nc, 0.0),
             seeds=_attr(at, "open_brush_seed", nc, 0),
             alphas=_attr(at, "open_brush_alpha", nc, 1.0),
@@ -917,7 +939,14 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
         if (replay is not None and has_orient and used_kind == POLY and not cyclic[c]
                 and replay.sizes[c] > 0 and scales[c] > 0
                 and np.array_equal(radius[a:b], replay.radii[a:b])):
+            original = replay.positions[a:b][:, [0, 2, 1]]
+            # Round-trip in float32 when comparing against Blender's stored meters.
+            # Only reuse source coordinates where the user hasn't moved the point.
+            local = P[a:b] * 10.0
+            unchanged = np.all((original * 0.1).astype(np.float32) == P[a:b], axis=1)
+            local[unchanged] = original[unchanged]
             kw["recorded"] = SimpleNamespace(
+                positions=local @ L[:3, :3].T + L[:3, 3] * 10.0,
                 size=float(replay.sizes[c]), seed=int(replay.seeds[c]),
                 pressures=replay.pressures[a:b], timestamps=replay.times[a:b],
                 colors=vcol[a:b, :3], alpha=float(replay.alphas[c]) * opacity,
