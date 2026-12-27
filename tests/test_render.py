@@ -134,6 +134,43 @@ class RenderEngineTest(unittest.TestCase):
         self.assertEqual(b.shape, (180, 320, 4))
         self.assertTrue(np.isfinite(b).all())
 
+    def test_only_main_sun_casts_shadows(self):
+        sc = empty_scene(location=(0, 0, 6), rotation=(0, 0, 0))
+        sc.camera.data.type = 'ORTHO'
+        sc.camera.data.ortho_scale = 4
+        sc.openbrush.mesh_strokes = 'NONE'
+        sc.openbrush.surface_shader = 'DiffuseOpaqueSingleSided'
+        sc["open_brush_lighting"] = True
+        bpy.ops.mesh.primitive_plane_add(size=4)
+        bpy.ops.mesh.primitive_plane_add(size=0.6, location=(1, 0, 1))
+
+        def sun(color):
+            bpy.ops.object.light_add(type='SUN', rotation=(0, math.pi / 4, 0))
+            obj = bpy.context.object
+            obj.data.color = color
+            obj.data.energy = math.pi
+            obj.data.use_shadow = True
+            return obj
+
+        main = sun((1, 0, 0))
+        sc["open_brush_sun_Shadow"] = main
+        sc["open_brush_sun_NoShadow"] = sun((0, 1, 0))
+        a = render("two_suns")
+        center = a[80, 128]
+        self.assertLess(center[0], 0.01)
+        self.assertGreater(center[1], 0.15)
+        self.assertGreater(a[80, 80, 0], 0.15)
+        sun((0, 0, 1))
+        bpy.ops.object.light_add(type='POINT', location=(0, 0, 2))
+        bpy.context.object.data.energy = 10000
+        np.testing.assert_array_equal(a, render("unassigned_lights"))
+        main.data.use_shadow = False
+        b = render("no_shadow")
+        self.assertGreater(b[80, 128, 0], 0.15)
+        np.testing.assert_array_equal(a[:, :, 1:], b[:, :, 1:])
+        main.rotation_euler.y = math.pi
+        self.assertLess(render("rotated_main")[80, 128, 0], 0.01)
+
     def test_imported_sky(self):
         sc = empty_scene()
         sc.world = bpy.data.worlds.new("Gradient")

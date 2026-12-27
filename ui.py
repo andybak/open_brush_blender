@@ -307,6 +307,10 @@ class OPENBRUSH_PT_render(_RenderPanel, Panel):
                 sub.prop(st, "background_color")
         else:
             sub.prop(st, "background_color")
+        if scene.get("open_brush_lighting"):
+            ambient = scene_graph.ambient_socket(scene.world)
+            if ambient is not None:
+                col.prop(ambient, "default_value", text="Ambient")
         col.prop(scene.render, "film_transparent", text="Transparent")
         col.separator()
         col.operator(OPENBRUSH_OT_bake_strokes.bl_idname, icon='MESH_DATA')

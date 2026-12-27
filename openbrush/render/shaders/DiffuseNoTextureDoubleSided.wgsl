@@ -40,6 +40,6 @@ fn fs_main(
     let c = material.p__Color;
     let vface = select(-1.0, 1.0, is_front);
     let albedo = c.rgb * in.color.rgb;
-    let lit = lambert_light(albedo, in.world_normal * vface);
+    let lit = lambert_light(albedo, in.world_normal * vface, in.world_pos);
     return vec4f(lit, 1.0);
 }

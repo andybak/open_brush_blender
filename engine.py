@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import traceback
+from copy import copy
 from types import SimpleNamespace
 
 import bpy
@@ -48,6 +49,22 @@ def _is_scene_content_update(update) -> bool:
         cls = getattr(bpy.types, cls_name, None)
         if cls is not None and isinstance(id_, cls):
             return False
+    return True
+
+
+def _lighting_only(updates, scene):
+    """Light edits need new uniforms, not new captured strokes or a preview switch."""
+    world = getattr(scene, "world", None)
+    tree = getattr(world, "node_tree", None)
+    for update in updates:
+        if not _is_scene_content_update(update):
+            continue
+        obj = update.id
+        if getattr(obj, "id_type", None) in {"LIGHT", "WORLD"} or getattr(obj, "type", None) == "LIGHT":
+            continue
+        if tree and getattr(obj, "original", obj) == tree.original:
+            continue
+        return False
     return True
 
 
@@ -503,6 +520,14 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
             return
         updates = getattr(depsgraph, "updates", ())
         has_content_update = any(_is_scene_content_update(u) for u in updates)
+        if has_content_update and view.capture is not None and _lighting_only(updates, depsgraph.scene):
+            # A previous job can still be using the old snapshot.
+            view.capture = copy(view.capture)
+            view.capture.lighting = scene_graph.brush_lighting(depsgraph)
+            view.dirty = True
+            view.changed = time.perf_counter() - VIEWPORT_DELAY
+            view.cancel()
+            return
         if view.capture is None or has_content_update:
             view.capture_dirty = scene_graph.collect_updates(depsgraph, view.capture_dirty)
             view.capture = None

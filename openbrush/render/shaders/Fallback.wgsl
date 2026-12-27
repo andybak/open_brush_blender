@@ -9,12 +9,14 @@ struct VOut {
     @location(1) color: vec4f,
     @location(2) id: f32,
     @location(3) world_normal: vec3f,
+    @location(4) world_pos: vec3f,
 };
 
 @vertex
 fn vs_main(in: VIn, @builtin(vertex_index) vid: u32) -> VOut {
     var o: VOut;
     let wp = model_point(in.pos);
+    o.world_pos = wp;
     o.pos = frame.view_proj * vec4f(wp, 1.0);
     o.uv = in.uv0.xy;
     o.color = in.color;
@@ -70,7 +72,7 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
     }
     let tex_lum = max(max(tex.r, tex.g), tex.b);
     let brightness = 0.35 + 0.65 * tex_lum;
-    let shade = 0.45 + 0.55 * half_lambert_term(in.world_normal);
+    let shade = fallback_light(in.world_normal, in.world_pos);
     rgb = rgb * brightness * shade * material.p__Opacity.x;
     return vec4f(rgb, alpha);
 }

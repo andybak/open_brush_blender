@@ -12,7 +12,7 @@ from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import png_loader
+from . import lighting, png_loader
 from .openbrush.render import (
     Renderer as _BaseRenderer,
     build_interleaved_vertices,
@@ -184,6 +184,14 @@ class BlenderRenderer(_BaseRenderer):
         self._recreate_targets(width, height)
         self._depth_only_pipeline = None
         self._transparent_pipelines = {}
+        self.lighting = lighting.Lighting(self)
+        self._pipeline_layout = _shaders.create_pipeline_layout(
+            self.device, [self._frame_bgl, self._material_bgl, self._texture_bgl, self.lighting.layout])
+
+    def _get_module(self, shader_body):
+        if shader_body not in self._modules:
+            self._modules[shader_body] = lighting.lighting_module(self.device, shader_body)
+        return self._modules[shader_body]
 
     def _staging_buffer(self, name: str, size: int):
         """Readback buffer kept across frames, recreated only when ``size`` changes."""
@@ -516,6 +524,7 @@ class BlenderRenderer(_BaseRenderer):
             slot = self._get_draw_slot(index, len(vb_bytes), len(idx_bytes))
             self.device.queue.write_buffer(slot["vertex_buffer"], 0, vb_bytes)
             self.device.queue.write_buffer(slot["index_buffer"], 0, idx_bytes)
+            slot["bounds"] = lighting.world_bounds(verts, group.model)
             slot["sig"] = group.signature
             slot["refs"] = group.refs
             out.append(slot)
@@ -537,6 +546,7 @@ class BlenderRenderer(_BaseRenderer):
         transparent: bool = False,
         want_depth: bool = False,
         sky=None,
+        rig=None,
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         if sky is not None:
             self._prepare_sky(sky)
@@ -580,11 +590,13 @@ class BlenderRenderer(_BaseRenderer):
             ]
             color_resources.append((pass_pipelines, slot, mat.tex_bg, group.num_indices))
 
+        shadows = self.lighting.prepare(rig, depth_groups + color_groups, slots, time)
         pending_warmup = bool(self._warmup_pending)
         self._warmup_pending.clear()
 
         def _encode_and_submit(do_read_depth: bool, do_read_back: bool = True):
             encoder = self.device.create_command_encoder()
+            self.lighting.encode(encoder, shadows)
             color_attachment = {
                 "view": self._color_view,
                 "clear_value": bg,
@@ -606,6 +618,7 @@ class BlenderRenderer(_BaseRenderer):
                 render_pass.set_pipeline(self._sky_pipeline)
                 render_pass.set_bind_group(0, self._sky_group)
                 render_pass.draw(3)
+            render_pass.set_bind_group(3, self.lighting.group)
             for pipeline, slot, tex_bg, nidx in depth_resources:
                 render_pass.set_bind_group(0, slot["frame_bg"])
                 render_pass.set_bind_group(1, slot["mat_bg"])
@@ -640,6 +653,7 @@ class BlenderRenderer(_BaseRenderer):
         return _encode_and_submit(want_depth)
 
     def close(self) -> None:
+        self.lighting.close()
         self._destroy_staging()
         self.__dict__.pop("_material_cache", None)
         for attr in ("_color_texture", "_depth_texture", "_white_tex", "_neutral_normal_tex", "_frame_buffer", "_sky_buffer"):
@@ -755,6 +769,7 @@ def render_frame(
             cam.view_proj,
             time=float(st.shader_time),
             background=bg,
+            rig=getattr(capture, "lighting", None),
             sky=_sky_uniforms(cam, st.sky) if not st.transparent and getattr(st, "sky", None) else None,
             transparent=bool(st.transparent),
             want_depth=want_depth,

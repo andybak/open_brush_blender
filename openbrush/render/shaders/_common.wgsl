@@ -524,31 +524,53 @@ fn camera_pos_ws() -> vec3f {
 // ---------------------------------------------------------------------------
 // Lighting rig (Unity desktop Standard/Lambert surface shader equivalent)
 // ---------------------------------------------------------------------------
-// Light direction points *toward* the light (Unity _WorldSpaceLightPos0).
-const LIGHT_DIR_WS: vec3f = vec3f(0.398014, 0.597021, -0.696530);
-const LIGHT_COLOR_WS: vec3f = vec3f(1.0, 1.0, 1.0);
-const AMBIENT_COLOR: vec3f = vec3f(0.22, 0.22, 0.24);
-
-fn ambient_sh(normal: vec3f) -> vec3f {
-    // Stand-in for Unity's SH9 ambient: hemisphere weighted constant.
-    return AMBIENT_COLOR * (0.65 + 0.35 * normal.y);
+struct BrushLights {
+    ambient: vec3f,
+    main_dir: vec3f,
+    main_rgb: vec3f,
+    fill_dir: vec3f,
+    fill_rgb: vec3f,
+    imported: bool,
 }
 
-// Unity Lambert surface model: ndotl = saturate(dot(N, L)); lighting =
-// ndotl * light + SH(normal). (Half-Lambert wraps the same term.)
-fn lambert_light(albedo: vec3f, normal: vec3f) -> vec3f {
+// Standalone renderer and scenes without imported lighting.
+fn default_lights(n: vec3f) -> BrushLights {
+    let key = vec3f(0.398014, 0.597021, -0.696530);
+    let ambient = vec3f(0.22, 0.22, 0.24) * (0.65 + 0.35 * n.y);
+    return BrushLights(ambient, key, vec3f(1.0), key, vec3f(0.0), false);
+}
+
+// BEGIN LIGHT SOURCE
+fn brush_lights(n: vec3f, world_pos: vec3f) -> BrushLights {
+    return default_lights(n);
+}
+// END LIGHT SOURCE
+
+fn diffuse_light(n: vec3f, lights: BrushLights) -> vec3f {
+    return lights.ambient + saturate(dot(n, lights.main_dir)) * lights.main_rgb
+        + saturate(dot(n, lights.fill_dir)) * lights.fill_rgb;
+}
+
+fn lambert_light(albedo: vec3f, normal: vec3f, world_pos: vec3f) -> vec3f {
     let n = normalize(normal);
-    let ndotl = saturate(dot(n, LIGHT_DIR_WS));
-    let lighting = ndotl * LIGHT_COLOR_WS + ambient_sh(n);
-    return albedo * lighting;
+    return albedo * diffuse_light(n, brush_lights(n, world_pos));
 }
 
-fn half_lambert_term(n: vec3f) -> f32 {
-    return saturate(dot(normalize(n), LIGHT_DIR_WS) * 0.5 + 0.5);
+fn fallback_light(normal: vec3f, world_pos: vec3f) -> vec3f {
+    let n = normalize(normal);
+    let lights = brush_lights(n, world_pos);
+    if lights.imported {
+        return diffuse_light(n, lights);
+    }
+    return vec3f(0.45 + 0.55 * saturate(dot(n, lights.main_dir) * 0.5 + 0.5));
 }
 
-// Unity StandardSpecular-equivalent lighting: Lambert diffuse + normalized
-// Blinn-Phong specular lobe driven by _SpecColor and _Shininess (smoothness).
+fn directional_specular(n: vec3f, v: vec3f, l: vec3f, power: f32) -> f32 {
+    let h = (l + v) / max(length(l + v), 1e-6);
+    let fresnel = 0.04 + 0.96 * pow(1.0 - saturate(dot(h, v)), 5.0);
+    return pow(saturate(dot(n, h)), power) * ((power + 8.0) / 8.0) * saturate(dot(n, l)) * fresnel;
+}
+
 fn standard_specular_light(
     albedo: vec3f,
     normal: vec3f,
@@ -558,20 +580,12 @@ fn standard_specular_light(
 ) -> vec3f {
     let n = normalize(normal);
     let v = normalize(camera_pos_ws() - world_pos);
-    let l = LIGHT_DIR_WS;
-    let ndotl = saturate(dot(n, l));
-    let diffuse = albedo * (ndotl * LIGHT_COLOR_WS + ambient_sh(n));
-
-    let smoothness = clamp(shininess, 0.0, 1.0);
-    let power = clamp(2.0 + smoothness * 126.0, 1.0, 128.0);
-    let h = normalize(l + v);
-    let ndoth = saturate(dot(n, h));
-    let ndotv = saturate(dot(n, v));
-    let spec_norm = (power + 8.0) / 8.0;
-    let spec_strength = pow(ndoth, power) * spec_norm * ndotl;
-    let fresnel = 0.04 + 0.96 * pow(1.0 - saturate(dot(h, v)), 5.0);
-    let spec = spec_color * LIGHT_COLOR_WS * spec_strength * fresnel;
-    return diffuse + spec + spec_color * ambient_sh(n) * 0.02 * ndotv;
+    let lights = brush_lights(n, world_pos);
+    let power = 2.0 + saturate(shininess) * 126.0;
+    let spec = lights.main_rgb * directional_specular(n, v, lights.main_dir, power)
+             + lights.fill_rgb * directional_specular(n, v, lights.fill_dir, power)
+             + lights.ambient * 0.02 * saturate(dot(n, v));
+    return albedo * diffuse_light(n, lights) + spec_color * spec;
 }
 
 // ---------------------------------------------------------------------------

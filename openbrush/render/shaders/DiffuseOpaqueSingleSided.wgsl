@@ -31,6 +31,6 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
     }
 
     let albedo = material.p__Color.rgb * in.color.rgb;
-    let lit = lambert_light(albedo, in.world_normal);
+    let lit = lambert_light(albedo, in.world_normal, in.world_pos);
     return vec4f(lit, 1.0);
 }

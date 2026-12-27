@@ -45,6 +45,6 @@ fn fs_main(
     // SurfaceOutput.Normal = float3(0,0,vface) -> flip geometric normal.
     let vface = select(-1.0, 1.0, is_front);
     let normal = in.world_normal * vface;
-    let lit = lambert_light(albedo, normal);
+    let lit = lambert_light(albedo, normal, in.world_pos);
     return vec4f(lit, 1.0);
 }

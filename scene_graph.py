@@ -1042,6 +1042,57 @@ def _instance_deps(inst, ob):
     return deps
 
 
+def ambient_socket(world):
+    """The importer separates the camera sky from the diffuse World color."""
+    if not world or not world.node_tree:
+        return None
+    socket = None
+    for node in world.node_tree.nodes:
+        if node.get("open_brush_ambient"):
+            if node.type == 'MIX_RGB':
+                return node.inputs[1]
+            if node.type == 'BACKGROUND':
+                socket = node.inputs['Color']
+    return socket
+
+
+def brush_lighting(depsgraph):
+    """Capture only the imported Sun roles, in the gamma project's native RGB."""
+    scene = depsgraph.scene_eval
+    if not scene.get("open_brush_lighting"):
+        return None
+
+    def gamma(rgb):
+        return tuple(12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055
+                     for x in np.maximum(rgb, 0.0))
+
+    socket = ambient_socket(scene.world)
+    ambient = gamma(socket.default_value[:3]) if socket is not None else (0., 0., 0.)
+    off = ((0., 1., 0.), (0., 0., 0.), False)
+    suns = [off, off]
+    roles = {}
+    for index, role in enumerate(("Shadow", "NoShadow")):
+        ob = scene.get("open_brush_sun_" + role)
+        if ob is not None:
+            roles[ob.original] = index
+    for inst in depsgraph.object_instances:
+        ob = inst.object
+        if ob.type != 'LIGHT' or inst.is_instance or not inst.show_self:
+            continue
+        index = roles.get(ob.original)
+        if index is None or ob.data.type != 'SUN':
+            continue
+        # Blender emits down local -Z. Shaders use the direction toward the Sun.
+        direction = R_B2OB @ np.asarray(inst.matrix_world)[:3, 2]
+        length = np.linalg.norm(direction)
+        if length < 1e-8:
+            continue
+        light = ob.data
+        rgb = gamma(np.asarray(light.color) * (light.energy / np.pi))
+        suns[index] = (tuple(direction / length), rgb, index == 0 and light.use_shadow and any(rgb))
+    return ambient, *suns
+
+
 def capture_scene(depsgraph, st, test_break=None, use_gpencil: bool | None = None, cache=None, dirty=None):
     """Capture meshes, curves, and Grease Pencil objects as plain NumPy snapshots.
 
@@ -1112,7 +1163,8 @@ def capture_scene(depsgraph, st, test_break=None, use_gpencil: bool | None = Non
     if new_cache is not None and completed:
         cache.clear()
         cache.update(new_cache)
-    return SimpleNamespace(meshes=meshes, curves=curves, gpencil=gpencil)
+    return SimpleNamespace(meshes=meshes, curves=curves, gpencil=gpencil,
+                           lighting=brush_lighting(depsgraph))
 
 
 # ======================================================================================

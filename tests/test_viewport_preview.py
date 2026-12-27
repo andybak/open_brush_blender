@@ -435,6 +435,23 @@ class TestViewportMaterialPreview(unittest.TestCase):
         self.assertEqual(rig.shading.type, 'RENDERED')
         self.assertFalse(self.engine.is_viewport_suspended(rig.space))
 
+    def test_sun_edits_reuse_strokes_without_dropping_to_material(self):
+        rig = _make_rig(self.bpy, preview=True)
+        eng = self._new_engine()
+        view = self._initial_render(rig, eng)
+        old = view.capture
+        old.gpencil = [object()]
+        rig.depsgraph.updates = [SimpleNamespace(id=SimpleNamespace(id_type="OBJECT", type="LIGHT"))]
+        with mock.patch.object(self.engine.scene_graph, "brush_lighting", return_value="edited"):
+            eng.view_update(rig.context, rig.depsgraph)
+            self.clock[0] += 0.001
+            eng.view_draw(rig.context, rig.depsgraph)
+        self.assertFalse(view.pending_drop)
+        self.assertEqual(len(self.capture_calls), 1)
+        self.assertIs(view.job.capture.gpencil, old.gpencil)
+        self.assertEqual(view.job.capture.lighting, "edited")
+        self.assertFalse(hasattr(old, "lighting"))
+
     def test_scene_edit_drops_debounces_folds_dirty_and_restores(self) -> None:
         rig = _make_rig(self.bpy, preview=True)
         eng = self._new_engine()
