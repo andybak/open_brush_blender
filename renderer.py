@@ -32,6 +32,41 @@ _VERTEX_BYTES = 26 * 4  # build_interleaved_vertices: 26 float32 per vertex
 _MAX_GROUP_BYTES = 128 << 20  # cap on one merged vertex buffer
 _MATERIAL_CACHE_MAX = 1024
 
+# TextureImporter.enableMipMap is off for these Open Brush texture GUIDs.
+# Some are waveform lookup tables, where averaging neighbouring values
+# changes the shader input rather than filtering a visible surface.
+_NO_MIPS = frozenset({
+    "2e1a7d5cb3753244e97923f78cc37197",  # Waveform
+    "164c6b5add812494f8f5395410e84ac8",  # Plasma
+    "d6a5bd2db2f9407499d2c40e01d0fd06",  # Rain
+    "0c1a21747a147e64ca86bb92080382ab",  # Sparks
+    "7c5b7a5849a78d74594c537e2592bca7",  # WaveformTube
+    "7c9e2c33abd01d5468b670b8d02d6925",  # WaveformPulse
+    "ea466d6b6f5981a418210cf0db7aee16",  # LightWire
+})
+
+
+def _mip_count(path, width, height):
+    # Bundled textures are powers of two. Keep arbitrary external images
+    # at their original resolution if a box filter would truncate an edge.
+    if path.stem in _NO_MIPS or width & (width - 1) or height & (height - 1):
+        return 1
+    return max(width, height).bit_length()
+
+
+def _half_texture(rgba):
+    """Average packed brush channels independently, including alpha masks."""
+    h, w = rgba.shape[:2]
+    total = rgba[::2, ::2].astype(np.uint16)
+    if w > 1:
+        total += rgba[::2, 1::2]
+    if h > 1:
+        total += rgba[1::2, ::2]
+        if w > 1:
+            total += rgba[1::2, 1::2]
+    count = min(2, h) * min(2, w)
+    return ((total + count // 2) // count).astype(np.uint8)
+
 
 class _Material:
     """A resolved material with its uniform bytes, passes and texture bind group."""
@@ -181,6 +216,14 @@ class BlenderRenderer(_BaseRenderer):
 
     def __init__(self, width: int, height: int):
         super().__init__(width, height, background=(0.0, 0.0, 0.0, 1.0))
+        # A single sampler is shared by the brush shaders. Filter along
+        # tilted ribbons without blurring across their narrow dimension.
+        self._sampler = self.device.create_sampler(
+            label="openbrush.brush_sampler",
+            address_mode_u="repeat", address_mode_v="repeat", address_mode_w="repeat",
+            mag_filter="linear", min_filter="linear", mipmap_filter="linear",
+            max_anisotropy=4,
+        )
         self._recreate_targets(width, height)
         self._depth_only_pipeline = None
         self._transparent_pipelines = {}
@@ -295,18 +338,24 @@ class BlenderRenderer(_BaseRenderer):
         # Flip vertically: wgpu v=0 is top row, Unity v=0 is bottom row.
         arr = np.ascontiguousarray(arr[::-1, :, :])
         h, w = arr.shape[0], arr.shape[1]
+        levels = _mip_count(path, w, h)
         tex = self.device.create_texture(
             size=(w, h, 1),
+            mip_level_count=levels,
             format="rgba8unorm",
             usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
             label=f"openbrush.tex.{path.name}",
         )
-        self.device.queue.write_texture(
-            {"texture": tex, "mip_level": 0, "origin": (0, 0, 0)},
-            arr.tobytes(),
-            {"offset": 0, "bytes_per_row": w * 4, "rows_per_image": h},
-            (w, h, 1),
-        )
+        for level in range(levels):
+            if level:
+                arr = _half_texture(arr)
+            h, w = arr.shape[:2]
+            self.device.queue.write_texture(
+                {"texture": tex, "mip_level": level, "origin": (0, 0, 0)},
+                arr,
+                {"offset": 0, "bytes_per_row": w * 4, "rows_per_image": h},
+                (w, h, 1),
+            )
         view = tex.create_view()
         result = (tex, view)
         self._texture_cache[key] = result

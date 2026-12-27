@@ -82,6 +82,17 @@ def empty_scene(width=256, height=160, location=(0.0, -5.0, 0.0), rotation=(math
 
 @unittest.skipUnless(GPU, "requires wgpu")
 class RenderEngineTest(unittest.TestCase):
+    def test_brush_mipmaps_are_uploaded_once(self):
+        tex_dir = Path(T.ROOT) / "openbrush" / "data" / "textures"
+        fire = tex_dir / "7fd085260938914449a4cdca9398e8d1.png"
+        plasma = tex_dir / "164c6b5add812494f8f5395410e84ac8.png"
+        renderer = addon.renderer._get_renderer(64, 64)
+        texture, view = renderer._load_texture(fire)
+        self.assertEqual(texture.mip_level_count, 9)
+        renderer.resize(128, 128)
+        self.assertIs(renderer._load_texture(fire)[1], view)
+        self.assertEqual(renderer._load_texture(plasma)[0].mip_level_count, 1)
+
     def assertBg(self, px, tol=0.02, msg=None):
         self.assertLess(float(np.abs(np.asarray(px)[..., :3] - bg_color()).max()), tol, msg)
 
@@ -458,6 +469,17 @@ class RenderEngineTest(unittest.TestCase):
 
 
 class PNGAndPreferencesTest(unittest.TestCase):
+    def test_packed_texture_mips(self):
+        # RGB and alpha can carry unrelated data. Don't premultiply either.
+        pixels = np.array([[[255, 0, 255, 0], [0, 0, 255, 255]],
+                           [[255, 0, 255, 0], [0, 1, 255, 255]]], dtype=np.uint8)
+        half = addon.renderer._half_texture
+        np.testing.assert_array_equal(half(pixels), [[[128, 0, 255, 128]]])
+        np.testing.assert_array_equal(half(pixels[:1]), [[[128, 0, 255, 128]]])
+        np.testing.assert_array_equal(half(pixels[:, :1]), [[[255, 0, 255, 0]]])
+        self.assertEqual(addon.renderer._mip_count(Path("wide.png"), 512, 64), 10)
+        self.assertEqual(addon.renderer._mip_count(Path("odd.png"), 15, 32), 1)
+
     def test_png_loader_all_vendored_textures(self):
         tex_dir = Path(T.ROOT) / "openbrush" / "data" / "textures"
         pngs = sorted(tex_dir.glob("*.png"))
