@@ -830,6 +830,7 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
     kinds = _attr(at, "curve_type", nc, CATMULL_ROM).astype(int)
     cyclic = _attr(at, "cyclic", nc, 0).astype(bool)
     mats = _attr(at, "material_index", nc, 0).astype(int)
+    scales = _attr(at, "open_brush_scale", nc, 0.0)
     fcol = _attr(at, "fill_color", nc, (0.0, 0.0, 0.0, 0.0))
     falpha = _attr(at, "fill_opacity", nc, 1.0)
     per_curve = _per_curve_visibility()
@@ -898,6 +899,8 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
                 "show_fill": bool(fill_id[c] != 0),
                 "fill_group": int(fill_id[c]),
             }
+        if np.isfinite(scales[c]) and scales[c] > 0 and size > 0:
+            kw["brush_scale"] = float(scales[c]) * size
         if has_orient:
             kw["orient"] = _transform_orient(rows[:, 9:15], L[:3, :3])
         if brush_idx is not None:

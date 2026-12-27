@@ -339,6 +339,7 @@ def _build_chunk_mesh(
     max_radius_ob: float,
     seed: int,
     time_offset_ms: int = 0,
+    brush_scale: float = 1.0,
 ) -> Optional[MeshData]:
     if len(pts_ob) < 2:
         return None
@@ -359,8 +360,10 @@ def _build_chunk_mesh(
     stroke.m_Type = Stroke.Type.NotCreated
     stroke.m_IntendedCanvas = canvas
     stroke.m_BrushGuid = desc.brush_guid
-    stroke.m_BrushScale = 1.0
-    stroke.m_BrushSize = float(max(1e-3, brush_size_ob))
+    # Width includes the canvas scale already. Restore pointer-space size
+    # separately so distance-based brushes use the recorded spawn spacing.
+    stroke.m_BrushScale = brush_scale
+    stroke.m_BrushSize = float(max(1e-3, brush_size_ob)) / brush_scale
     stroke.m_Color = Color(
         float(max(0.0, min(1.0, color_srgb[0]))),
         float(max(0.0, min(1.0, color_srgb[1]))),
@@ -394,6 +397,7 @@ def polyline_to_draw_items(
     orient: Optional[np.ndarray] = None,
     cyclic: bool = False,
     max_chunk_pts: int = MAX_CHUNK_PTS,
+    brush_scale: float = 1.0,
 ) -> List[DrawItem]:
     """Convert a 3D Blender-space polyline into one or more Open Brush DrawItems.
 
@@ -473,6 +477,7 @@ def polyline_to_draw_items(
             max_radius_ob=max_radius_ob,
             seed=(seed + chunk_idx * 97) & 0x7FFFFFFF,
             time_offset_ms=start * 16,
+            brush_scale=brush_scale,
         )
         if mesh is not None:
             items.append(DrawItem(mesh=mesh, descriptor=desc))
@@ -1128,6 +1133,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
     point_brushes = getattr(stroke, "point_brushes", None)
     stroke_brush = getattr(stroke, "brush", None)
     orient = getattr(stroke, "orient", None)
+    brush_scale = getattr(stroke, "brush_scale", 1.0)
     if point_brushes is not None and len(point_brushes) == len(stroke.P):
         # Orientation columns ride along with the positions so splits interpolate both.
         rows = stroke.P if orient is None else np.concatenate((stroke.P, orient), axis=1)
@@ -1150,6 +1156,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
                 st.scene_scale,
                 seed,
                 cam,
+                brush_scale=brush_scale,
                 orient=r_pts[:, 3:] if orient is not None else None,
                 cyclic=r_cyc,
             )
@@ -1170,6 +1177,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
                     st.scene_scale,
                     seed,
                     cam,
+                    brush_scale=brush_scale,
                     orient=r_pts[:, 3:] if orient is not None else None,
                     cyclic=r_cyc,
                 )
@@ -1191,6 +1199,7 @@ def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]
         st.scene_scale,
         seed,
         cam,
+        brush_scale=brush_scale,
         orient=orient,
         cyclic=stroke.cyclic,
     )

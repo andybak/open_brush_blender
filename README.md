@@ -46,6 +46,10 @@ Transform** in the Open Brush panel so AgX/Filmic do not alter brush colors.
   attribute, for example with *Store Named Attribute* in Geometry Nodes. Useful for
   strokes that lie on a surface, hair, and imported strokes with a recorded
   orientation. An optional `stroke_up` vector sets roll for brushes that use it.
+- **Particle spacing**: Grease Pencil imports can store the original canvas scale
+  in the per-curve float attribute `open_brush_scale`. This keeps Dots and other
+  distance-based brushes spaced correctly even when strokes have the same width.
+  Older drawings without the attribute use a scale of one.
 - **Baking**: **Bake Open Brush Strokes to Mesh** converts selected Curve and
   Grease Pencil objects to Blender meshes with `Col` color attributes and
   `UVMap`.

@@ -31,6 +31,23 @@ class StrokeNormalTests(unittest.TestCase):
         verts = np.concatenate([np.asarray(i.mesh.vertices) for i in items])
         return np.ptp(self.strokes.ob_to_blender_points(verts, 10.0), axis=0)
 
+    def test_dots_keep_spacing_independent_of_radius(self):
+        # A 10x canvas stroke with diameter 0.8 m spaces Dots 0.25 m apart.
+        pts = np.zeros((45, 3))
+        pts[:, 0] = np.linspace(0, 8.1, 45)
+        stroke = gp_tests._make_stroke(pts, brush="Dots")
+        stroke.radius[:] = 0.4
+        stroke.brush_scale = 10.0
+        items = self.strokes._gp_stroke_items(
+            stroke, "grid", gp_tests._make_cam(), gp_tests._make_settings(), 0)
+        self.assertEqual(len(items), 1)
+        mesh = items[0].mesh
+        centers = np.asarray(mesh.normals)[::4]
+        self.assertEqual(len(centers), 33)
+        np.testing.assert_allclose(np.linalg.norm(np.diff(centers, axis=0), axis=1), 2.5, atol=1e-4)
+        diagonals = np.linalg.norm(np.asarray(mesh.vertices)[::4] - centers, axis=1)
+        np.testing.assert_allclose(diagonals, 8 / np.sqrt(2), atol=1e-4)
+
     def test_ribbon_lies_in_plane_of_given_normal(self):
         facing_z = self._ribbon((0, 0, 1))
         self.assertGreater(facing_z[1], 0.05)
