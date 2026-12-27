@@ -831,6 +831,16 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
     cyclic = _attr(at, "cyclic", nc, 0).astype(bool)
     mats = _attr(at, "material_index", nc, 0).astype(int)
     scales = _attr(at, "open_brush_scale", nc, 0.0)
+    replay = None
+    if all("open_brush_" + name in at for name in ("size", "seed", "pressure", "radius", "time_ms", "alpha")):
+        replay = SimpleNamespace(
+            sizes=_attr(at, "open_brush_size", nc, 0.0),
+            seeds=_attr(at, "open_brush_seed", nc, 0),
+            alphas=_attr(at, "open_brush_alpha", nc, 1.0),
+            pressures=_attr(at, "open_brush_pressure", n, 1.0),
+            radii=_attr(at, "open_brush_radius", n, 0.0),
+            times=_attr(at, "open_brush_time_ms", n, 0).astype(np.int32).view(np.uint32),
+        )
     fcol = _attr(at, "fill_color", nc, (0.0, 0.0, 0.0, 0.0))
     falpha = _attr(at, "fill_opacity", nc, 1.0)
     per_curve = _per_curve_visibility()
@@ -903,6 +913,15 @@ def _v3_gp_strokes(ob, layer, M, opacity, depsgraph):
             kw["brush_scale"] = float(scales[c]) * size
         if has_orient:
             kw["orient"] = _transform_orient(rows[:, 9:15], L[:3, :3])
+        # Radius edits, fitted curves and cyclic strokes need Blender's evaluated widths.
+        if (replay is not None and has_orient and used_kind == POLY and not cyclic[c]
+                and replay.sizes[c] > 0 and scales[c] > 0
+                and np.array_equal(radius[a:b], replay.radii[a:b])):
+            kw["recorded"] = SimpleNamespace(
+                size=float(replay.sizes[c]), seed=int(replay.seeds[c]),
+                pressures=replay.pressures[a:b], timestamps=replay.times[a:b],
+                colors=vcol[a:b, :3], alpha=float(replay.alphas[c]) * opacity,
+            )
         if brush_idx is not None:
             s_brush, s_pbrushes = _resample_point_brushes(
                 brush_idx[a:b], used_kind, bool(cyclic[c]), c_res, len(rows), vg_brushes

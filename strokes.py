@@ -14,17 +14,14 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from .openbrush.brushes import STROKE_BRUSH_CLASSES
-from .openbrush.canvas import Canvas, Pointer
+from .openbrush.replay import replay_stroke
 from .openbrush.catalog import BrushCatalog, BrushDescriptor
 from .openbrush.geometry_pool import MeshData, Semantic, TexcoordInfo, VertexLayout
 from .openbrush.math3d import (
-    Color,
     Quat,
-    TrTransform,
     Vec3,
 )
 from .openbrush.render import DrawItem
-from .openbrush.stroke import ControlPoint, Stroke
 from .scene_graph import R_B2OB
 
 INK_GUID = "f5c336cf-5108-4b40-ade9-c687504385ab"
@@ -343,43 +340,16 @@ def _build_chunk_mesh(
 ) -> Optional[MeshData]:
     if len(pts_ob) < 2:
         return None
-    cps: List[ControlPoint] = []
-    inv_max_r = 1.0 / max(max_radius_ob, 1e-6)
-    for i in range(len(pts_ob)):
-        p = pts_ob[i]
-        pressure = max(0.05, min(1.0, float(radii_ob[i]) * inv_max_r))
-        cps.append(ControlPoint(
-            m_Pos=Vec3(float(p[0]), float(p[1]), float(p[2])),
-            m_Orient=quats[i],
-            m_Pressure=pressure,
-            m_TimestampMs=time_offset_ms + i * 16,
-        ))
-    canvas = Canvas()
-    pointer = Pointer(canvas)
-    stroke = Stroke()
-    stroke.m_Type = Stroke.Type.NotCreated
-    stroke.m_IntendedCanvas = canvas
-    stroke.m_BrushGuid = desc.brush_guid
-    # Width includes the canvas scale already. Restore pointer-space size
-    # separately so distance-based brushes use the recorded spawn spacing.
-    stroke.m_BrushScale = brush_scale
-    stroke.m_BrushSize = float(max(1e-3, brush_size_ob)) / brush_scale
-    stroke.m_Color = Color(
-        float(max(0.0, min(1.0, color_srgb[0]))),
-        float(max(0.0, min(1.0, color_srgb[1]))),
-        float(max(0.0, min(1.0, color_srgb[2]))),
-        float(max(0.0, min(1.0, alpha))),
-    )
-    stroke.m_Seed = int(seed)
-    stroke.m_ControlPoints = cps
-    stroke.m_ControlPointsToDrop = [False] * len(cps)
+    pressures = np.clip(radii_ob / max(max_radius_ob, 1e-6), 0.05, 1.0)
+    times = range(time_offset_ms, time_offset_ms + 16 * len(pts_ob), 16)
     try:
-        mesh = stroke.Recreate(pointer, TrTransform.identity, canvas)
+        return replay_stroke(
+            desc, pts_ob.tolist(), quats, pressures, times,
+            size=max(1e-3, brush_size_ob) / brush_scale, scale=brush_scale,
+            color=tuple(float(np.clip(c, 0, 1)) for c in (*color_srgb, alpha)), seed=seed,
+        )
     except Exception:
         return None
-    if mesh is None or mesh.num_verts == 0 or mesh.num_tris == 0:
-        return None
-    return mesh
 
 
 def polyline_to_draw_items(
@@ -1109,6 +1079,37 @@ def _split_stroke_by_brush(
     return out
 
 
+# .tilt uses (x, z, y) in Blender coordinates. The renderer also reflects X.
+# Apply that reflection after brush generation to preserve pointer handedness.
+_TILT_MODEL = np.diag([-1., 1., 1., 1.])
+
+
+def _recorded_items(stroke, desc, st, size_scale, color_srgb):
+    rec = stroke.recorded
+    pts = stroke.P[:, [0, 2, 1]] * st.scene_scale
+    axes = stroke.orient[:, [0, 2, 1, 3, 5, 4]]
+    rotations = [Quat.look_rotation(Vec3(*row[:3]), Vec3(*row[3:])) for row in axes.tolist()]
+    scale = stroke.brush_scale * st.scene_scale / 10.0
+    seed = rec.seed if not (st.seed or st.boil_frame) else _stable_seed(rec.seed, st.seed, st.boil_frame)
+    override = stroke.mat.use_color and stroke.mat.color_override is not None
+    point_colors = None
+    if not override:
+        color_srgb = linear_to_srgb_rgb(rec.colors[0])
+        if np.any(rec.colors != rec.colors[0]):
+            point_colors = np.array([linear_to_srgb_rgb(c) for c in rec.colors])
+    try:
+        mesh = replay_stroke(
+            desc, pts.tolist(), rotations, rec.pressures, rec.timestamps,
+            size=rec.size * size_scale, scale=scale, color=(*color_srgb, rec.alpha), seed=seed,
+            point_colors=point_colors,
+        )
+    except (ArithmeticError, AssertionError, LookupError, ValueError):
+        return []
+    if mesh is None:
+        return []
+    return [DrawItem(mesh=mesh, descriptor=desc, transform=_TILT_MODEL)]
+
+
 def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]:
     # Screen widths and missing orientations depend on the current view.
     # Particle billboards with stored orientation face the camera in WGSL.
@@ -1152,6 +1153,11 @@ def _build_gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[Dra
     stroke_brush = getattr(stroke, "brush", None)
     orient = getattr(stroke, "orient", None)
     brush_scale = getattr(stroke, "brush_scale", 1.0)
+    if (getattr(stroke, "recorded", None) is not None and not stroke.screen
+            and point_brushes is None and orient is not None):
+        if stroke.alpha.mean() <= 0.004:
+            return []
+        return _recorded_items(stroke, resolve_descriptor(stroke_brush or default_brush), st, size_scale, color_srgb)
     if point_brushes is not None and len(point_brushes) == len(stroke.P):
         # Orientation columns ride along with the positions so splits interpolate both.
         rows = stroke.P if orient is None else np.concatenate((stroke.P, orient), axis=1)
@@ -1316,6 +1322,8 @@ def _merge_items_to_baked(
         if mesh is None or mesh.num_verts == 0 or mesh.num_tris == 0:
             continue
         v_b = ob_to_blender_points(mesh.vertices, scene_scale).astype(np.float32)
+        if item.transform is _TILT_MODEL:
+            v_b[:, 0] *= -1
         t = np.asarray(mesh.triangles, dtype=np.int32) + offset
         nv = len(v_b)
         if mesh.colors is not None:
