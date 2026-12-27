@@ -5,7 +5,7 @@ using the deterministic stroke geometry generator and WGSL shader library from
 [open-brush-stroke-gen-py](https://github.com/n1ckfg/open-brush-stroke-gen-py)
 via headless `wgpu`.
 
-Tested with Blender 5.3 (targets 4.2+).
+Tested with Blender 5.2 on macOS and Blender 5.3 (targets 4.2+).
 
 ## Install
 
@@ -26,6 +26,36 @@ Blender's bundled NumPy is not shadowed). Or install manually:
 
 Then choose **Open Brush** as the Render Engine. Click **Use Standard View
 Transform** in the Open Brush panel so AgX/Filmic do not alter brush colors.
+
+## Live drawing with the Blender connector
+
+For Blender 5.0 or later, enable the [Open Brush Blender Connector](https://github.com/icosa-foundation/openbrush-blender-connector)
+and the [Open Brush Importer](https://github.com/icosa-foundation/blender-tilt-importer).
+They share the stroke creation code used for `.tilt` files. Enable this add-on for
+**Mesh** geometry or **Open Brush** rendering. Only the latter requires wgpu.
+
+1. Open the 3D Viewport sidebar with **N** and select **Open Brush**.
+2. Choose **Geometry** and **Render Engine** independently. **Keep Current**
+   respects the scene setting. An explicit choice changes the entire scene
+   when the next batch arrives.
+3. Choose **Start Listener**, then **Register with Open Brush** while Open Brush
+   is running. Finish a stroke and switch to **Rendered** viewport shading.
+
+| Geometry | Open Brush renderer | EEVEE or Cycles |
+| --- | --- | --- |
+| Grease Pencil | Replays editable strokes with brush shaders | Native Grease Pencil strokes |
+| Mesh | Reads indexed brush geometry and shader attributes directly | Uses Blender node materials and motion modifiers |
+| Curves | Applies brush shaders along editable paths | Uses beveled poly splines |
+
+For a flat brush that follows the controller's orientation, use Grease Pencil
+or Mesh. Curves use Blender's path orientation. Streaming keeps the scene's
+lighting and world. Import a sketch first if you want its saved environment.
+
+The connector's **Auto** format requests binary from compatible Open Brush builds
+and falls back to legacy text. Binary and full JSON strokes carry the original
+seed, pointer size, scale and point times. With legacy text, randomized brushes
+and particle spacing can differ from a saved sketch. See the
+[format and receiver examples](https://github.com/icosa-foundation/openbrush-blender-connector#stroke-format).
 
 ## Features
 
