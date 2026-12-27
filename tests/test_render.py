@@ -685,11 +685,16 @@ class PNGAndPreferencesTest(unittest.TestCase):
         finally:
             addon.register()
 
-        # Re-open saved file: transient modifier was not persisted in the .blend
-        bpy.ops.wm.open_mainfile(filepath=blend_path)
+        # load_post normally rebuilds the modifier before open_mainfile returns.
+        # Observe the file contents first, then exercise the real rebuild.
+        with mock.patch.object(addon.engine, "sync_gp_vg_bridges") as rebuild:
+            bpy.ops.wm.open_mainfile(filepath=blend_path)
+            rebuild.assert_called()
         ob2 = bpy.data.objects["GP_VG_Test"]
         self.assertNotIn(addon.engine.VG_BRIDGE_MOD_NAME, [m.name for m in ob2.modifiers])
         self.assertFalse(any(ng.get(addon.engine.VG_BRIDGE_SIG_PROP) is not None for ng in bpy.data.node_groups))
+        addon.engine.sync_gp_vg_bridges()
+        self.assertIn(addon.engine.VG_BRIDGE_MOD_NAME, [m.name for m in ob2.modifiers])
 
 
 class StrokeNormalTest(unittest.TestCase):
