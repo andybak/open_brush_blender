@@ -3,7 +3,7 @@
 import numpy as np
 
 from .canvas import Canvas, Pointer
-from .math3d import Color, Quat, Vec3
+from .math3d import Color32, Quat, Vec3
 from .stroke import ControlPoint, Stroke
 
 
@@ -15,7 +15,10 @@ def replay_stroke(brush, positions, orientations, pressures, timestamps, *, size
     line.m_BrushGuid = brush.brush_guid
     line.m_BrushSize = float(size)
     line.m_BrushScale = float(scale)
-    line.m_Color = Color(*color)
+    # Match Unity's float32 Color -> Color32 rounding. Truncation biases
+    # fractional channels down, which accumulates across additive overlaps.
+    rgba = np.clip(np.asarray(color, dtype=np.float32), 0, 1)
+    line.m_Color = Color32(*np.rint(rgba * np.float32(255)))
     line.m_Seed = int(seed)
     points = []
     for p, q, pressure, timestamp in zip(positions, orientations, pressures, timestamps, strict=True):

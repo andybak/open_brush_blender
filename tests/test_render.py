@@ -469,6 +469,14 @@ class RenderEngineTest(unittest.TestCase):
 
 
 class PNGAndPreferencesTest(unittest.TestCase):
+    def test_replay_rounds_stroke_color_to_nearest_byte(self):
+        from types import SimpleNamespace
+        replay = addon.openbrush.replay
+        with mock.patch.object(replay.Pointer, "RecreateLineFromMemory", return_value=None) as draw:
+            replay.replay_stroke(SimpleNamespace(brush_guid="test"), [], [], [], [],
+                                 size=1, scale=1, color=(0.099999999, 0.5, 0.75, 1), seed=0)
+        self.assertEqual(tuple(draw.call_args.args[0].m_Color), (26, 128, 191, 255))
+
     def test_packed_texture_mips(self):
         # RGB and alpha can carry unrelated data. Don't premultiply either.
         pixels = np.array([[[255, 0, 255, 0], [0, 0, 255, 255]],
