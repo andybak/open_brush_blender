@@ -1110,6 +1110,24 @@ def _split_stroke_by_brush(
 
 
 def _gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]:
+    # Screen widths and missing orientations depend on the current view.
+    # Particle billboards with stored orientation face the camera in WGSL.
+    if stroke.screen or getattr(stroke, "orient", None) is None:
+        return _build_gp_stroke_items(stroke, obj_name, cam, st, idx)
+
+    # Geometry and material edits replace the captured record. Keep only the
+    # latest settings variant so changing the seed or scale can't grow the cache.
+    key = (obj_name, idx, st.seed, st.boil_frame, st.gp_brush, st.gp_size_scale, st.scene_scale)
+    cache = _record_cache(stroke)
+    entry = cache.get("gp_stroke")
+    if entry is not None and entry[0] == key:
+        return entry[1]
+    items = _build_gp_stroke_items(stroke, obj_name, cam, st, idx)
+    cache["gp_stroke"] = (key, items)
+    return items
+
+
+def _build_gp_stroke_items(stroke, obj_name: str, cam, st, idx: int) -> List[DrawItem]:
     mat = stroke.mat
     if mat.stroke_holdout:
         return []

@@ -48,6 +48,49 @@ class StrokeNormalTests(unittest.TestCase):
         diagonals = np.linalg.norm(np.asarray(mesh.vertices)[::4] - centers, axis=1)
         np.testing.assert_allclose(diagonals, 8 / np.sqrt(2), atol=1e-4)
 
+    def test_camera_moves_reuse_oriented_ribbons_and_particles(self):
+        pts = np.zeros((16, 3))
+        pts[:, 0] = np.linspace(0, 1, len(pts))
+        for brush in ("Ink", "Dots"):
+            stroke = gp_tests._make_stroke(pts, brush=brush)
+            stroke.orient = np.tile([0., 0., 1., 1., 0., 0.], (len(pts), 1))
+            st = gp_tests._make_settings()
+            cam = gp_tests._make_cam()
+
+            def mesh():
+                return self.strokes._gp_stroke_items(stroke, "GP", cam, st, 0)[0].mesh
+
+            first = mesh()
+            cam.cam_pos_ob = np.array([0., 50., 0.])
+            self.assertIs(mesh(), first)
+            for name in ("gp_size_scale", "scene_scale", "seed", "boil_frame"):
+                setattr(st, name, getattr(st, name) + 1)
+                updated = mesh()
+                self.assertIsNot(updated, first, name)
+                first = updated
+
+    def test_camera_facing_and_screen_width_strokes_follow_view(self):
+        pts = np.zeros((16, 3))
+        pts[:, 0] = np.linspace(0, 1, len(pts))
+        stroke = gp_tests._make_stroke(pts)
+        cam = gp_tests._make_cam()
+        cam.is_ortho = True
+        st = gp_tests._make_settings()
+
+        def extent():
+            mesh = self.strokes._gp_stroke_items(stroke, "GP", cam, st, 0)[0].mesh
+            return np.ptp(np.asarray(mesh.vertices), axis=0)
+
+        before = extent()
+        cam.cam_back_ob = np.array([0., 1., 0.])
+        self.assertFalse(np.allclose(before, extent()))
+        stroke.screen = True
+        stroke.radius[:] = 25.
+        stroke.orient = np.tile([0., 0., 1., 1., 0., 0.], (len(pts), 1))
+        before = extent()
+        cam.world_per_px *= 2
+        np.testing.assert_allclose(extent()[2], before[2] * 2, rtol=1e-5)
+
     def test_ribbon_lies_in_plane_of_given_normal(self):
         facing_z = self._ribbon((0, 0, 1))
         self.assertGreater(facing_z[1], 0.05)
