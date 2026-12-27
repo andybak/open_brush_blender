@@ -4,7 +4,7 @@ No window or swapchain is involved: rendering goes to an offscreen RGBA8Unorm
 target with a Depth32Float depth buffer, and pixels are read back through a
 256-byte-row-padded copy buffer into a numpy RGBA8 array / PIL image.
 
-Blend modes (``m_BlendMode`` / shader hints / explicit override):
+Renderer blend overrides (distinct from Open Brush m_BlendMode):
     0 or "opaque"   -> no blending, depth write enabled
     1 or "alpha"    -> SrcAlpha / OneMinusSrcAlpha, depth test no depth write
     2 or "additive" -> One / One, depth test no depth write
@@ -233,6 +233,14 @@ SHADER_BLEND_OVERRIDES: Dict[str, str] = {
 }
 
 
+def _export_blend_mode(value: Any) -> str:
+    # Open Brush ExportableMaterialBlendMode (IExportableMaterial.cs).
+    # AlphaMask shaders discard holes. Surviving fragments must write depth.
+    return {"0": "opaque", "1": "opaque", "2": "additive", "3": "alpha"}.get(
+        str(value), blend_mode_from_value(value)
+    )
+
+
 def _resolve_blend_mode(
     shader_unity_name: str,
     material: Optional[dict],
@@ -249,17 +257,12 @@ def _resolve_blend_mode(
         return "additive"
     if "multiplicative" in hint:
         return "multiply"
-    val = None
-    if material:
-        if "blend_mode" in material:
-            val = material.get("blend_mode")
-        elif "m_BlendMode" in material:
-            val = material.get("m_BlendMode")
-    if val is None and descriptor is not None:
-        val = getattr(descriptor, "m_BlendMode", None)
+    if material and material.get("blend_mode") is not None:
+        return blend_mode_from_value(material["blend_mode"])
+    val = material.get("m_BlendMode") if material else None
     if val is None:
-        return "opaque"
-    return blend_mode_from_value(val)
+        val = getattr(descriptor, "m_BlendMode", None)
+    return _export_blend_mode(val)
 
 
 @dataclass
@@ -495,13 +498,16 @@ def _normalize_draw_items(items) -> List[DrawItem]:
 
 
 def _dict_to_draw_item(d: dict) -> DrawItem:
+    blend = d.get("blend_mode")
+    if blend is None and d.get("m_BlendMode") is not None:
+        blend = _export_blend_mode(d["m_BlendMode"])
     return DrawItem(
         mesh=d.get("mesh") or d.get("mesh_data"),
         material=d.get("material") or d.get("material_dict"),
         shader=d.get("shader") or d.get("shader_name"),
         transform=d.get("transform") or d.get("canvas_transform") or d.get("world_transform"),
         color_override=d.get("color_override") or d.get("stroke_color") or d.get("color"),
-        blend_mode=d.get("blend_mode") or d.get("m_BlendMode"),
+        blend_mode=blend,
         descriptor=d.get("descriptor") or d.get("brush_descriptor"),
     )
 

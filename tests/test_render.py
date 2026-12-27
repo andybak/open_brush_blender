@@ -295,6 +295,20 @@ class RenderEngineTest(unittest.TestCase):
         self.assertGreater(float((img[..., 1] > 0.2).mean()), 0.02)
 
     @unittest.skipUnless(hasattr(bpy.data, "grease_pencils") and bpy.app.version >= (4, 3, 0), "requires GREASEPENCIL v3")
+    def test_marker_crossing_follows_depth(self):
+        sc = empty_scene(width=160, height=120)
+        sc.openbrush.gp_brush = "Marker"
+        T.add_gpencil_v3("Vertical", [(0, 0, z) for z in (-1, 0, 1)],
+                         color=(1, 0, 0, 1), radius=0.2)
+        wave = T.add_gpencil_v3("Horizontal", [(x, 0, 0) for x in (-1, 0, 1)],
+                                color=(0, 0, 1, 1), radius=0.2)
+        # Keep draw order constant while moving the horizontal stroke through the other.
+        for y, visible, hidden in ((0.5, 0, 2), (-0.5, 2, 0)):
+            wave.location.y = y
+            center = render("marker_crossing")[60, 80]
+            self.assertGreater(float(center[visible]), 0.5)
+            self.assertLess(float(center[hidden]), 0.05)
+
     def test_grease_pencil_v3_and_fill(self):
         sc = empty_scene(width=180, height=120, location=(0.0, -6.0, 0.0))
         pts = [(-1.5, 0.0, -1.0), (1.5, 0.0, -1.0), (1.5, 0.0, 1.0), (-1.5, 0.0, 1.0)]
