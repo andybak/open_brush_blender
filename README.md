@@ -27,11 +27,10 @@ Blender's bundled NumPy is not shadowed). Or install manually:
 Then choose **Open Brush** as the Render Engine. Click **Use Standard View
 Transform** in the Open Brush panel so AgX/Filmic do not alter brush colors.
 
-## Live drawing with the Blender connector
+## Live drawing from Open Brush
 
-For Blender 5.0 or later, enable the [Open Brush Blender Connector](https://github.com/icosa-foundation/openbrush-blender-connector)
-and the [Open Brush Importer](https://github.com/icosa-foundation/blender-tilt-importer).
-They share the stroke creation code used for `.tilt` files. Enable this add-on for
+For Blender 4.5 or later, enable the [Open Brush add-on](https://github.com/icosa-foundation/blender-tilt-importer).
+It creates live strokes the same way as strokes from `.tilt` files. Enable this add-on too for
 **Mesh** geometry or **Open Brush** rendering. Only the latter requires wgpu.
 
 1. Open the 3D Viewport sidebar with **N** and select **Open Brush**.
@@ -51,17 +50,17 @@ For a flat brush that follows the controller's orientation, use Grease Pencil
 or Mesh. Curves use Blender's path orientation. Streaming keeps the scene's
 lighting and world. Import a sketch first if you want its saved environment.
 
-The connector's **Auto** format requests binary from compatible Open Brush builds
+The **Auto** format requests binary from compatible Open Brush builds
 and falls back to legacy text. Binary and full JSON strokes carry the original
 seed, pointer size, scale and point times. With legacy text, randomized brushes
 and particle spacing can differ from a saved sketch. See the
-[format and receiver examples](https://github.com/icosa-foundation/openbrush-blender-connector#stroke-format).
+[format and receiver examples](https://github.com/icosa-foundation/blender-tilt-importer/blob/main/live_painting/README.md#stroke-format).
 
 ## Features
 
 - **Imported .tilt sketches** use the same brush generator for Mesh and
-  Grease Pencil with the [Open Brush importer](https://github.com/icosa-foundation/blender-tilt-importer).
-  Choose **Open Brush** in the importer's Render Engine menu. Tagged brush
+  Grease Pencil with the [Open Brush add-on](https://github.com/icosa-foundation/blender-tilt-importer).
+  Choose **Open Brush** in its Render Engine menu. Tagged brush
   meshes use their indexed geometry and shader attributes directly, bypassing
   generic mesh contours. Grease Pencil replays recorded pointer data and
   caches view-independent stroke meshes between camera moves.
