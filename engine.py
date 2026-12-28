@@ -20,6 +20,7 @@ from . import renderer as renderer_mod
 from . import scene_graph
 
 VIEWPORT_DELAY = 0.2  # seconds the viewport must hold still before rendering
+LIVE_FRAME_LIMIT = 0.1  # seconds a frame can take and still be drawn while the camera moves
 SUSPENDED_POLL_INTERVAL = 0.05  # seconds between checks while dropped to Material Preview
 
 _MSGBUS_OWNER = object()
@@ -293,9 +294,7 @@ def _monitor_suspended():
                     view.job = _viewport_job(depsgraph, region, rv3d, space, view, suspended=True)
 
             if not view.dirty and view.job is not None and (view.job.image is not None or view.job.done):
-                if view.job.image is not None:
-                    view.image = view.job.image
-                    view.transparent = view.job.transparent
+                view.use_job_image()
                 view.suspended = False
                 view.restoring = True
                 space.shading.type = 'RENDERED'
@@ -530,7 +529,7 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
             return
         if view.capture is None or has_content_update:
             view.capture_dirty = scene_graph.collect_updates(depsgraph, view.capture_dirty)
-            view.capture = None
+            view.capture = view.live_capture = None
         if not updates and view.capture is not None and view.engine_token == token:
             return
         view.dirty = True
@@ -574,11 +573,12 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
             view.dirty = True
             view.changed = now
         if camera_key != view.camera_key:
-            if is_live_engine:
-                should_drop = True
             view.camera_key = camera_key
-            view.dirty = True
-            view.changed = now
+            if not _render_live(depsgraph, region, rv3d, space, view):
+                if is_live_engine:
+                    should_drop = True
+                view.dirty = True
+                view.changed = now
 
         if not is_live_engine:
             view.engine_token = token
@@ -601,9 +601,7 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
                 view.job = _viewport_job(depsgraph, region, rv3d, space, view, suspended=False)
         if not view.pending_drop and ((view.dirty and has_pkg) or (view.job is not None and not view.job.done)):
             self._poll(view)
-        if view.job is not None and view.job.image is not None:
-            view.image = view.job.image
-            view.transparent = view.job.transparent
+        view.use_job_image()
 
         if view.image is None or view.transparent != st.transparent:
             view.transparent = st.transparent
@@ -672,16 +670,35 @@ class _Viewport:
         self.capture_key = None
         self.capture_cache = {}
         self.capture_dirty = None
+        # The capture that finished rendering, and whether it's quick enough to
+        # draw again on every camera move
+        self.live_capture = None
+        self.live = False
 
     def cancel(self):
         if self.job is not None:
             self.job.cancel()
             self.job = None
 
+    def use_job_image(self):
+        job = self.job
+        if job is None or job.image is None or job.image is self.image:
+            return
+        self.image = job.image
+        self.transparent = job.transparent
+        # The first render of a capture also builds its strokes, so its time says
+        # nothing about later ones. Try those live.
+        self.live = job.capture is not self.live_capture or job.duration <= LIVE_FRAME_LIMIT
+        self.live_capture = job.capture
+
+
+def _capture_key(depsgraph, st, use_gp: bool):
+    return (use_gp, bool(st.use_curves), depsgraph.view_layer.name, st.frame)
+
 
 def _viewport_capture(depsgraph, st, use_gp: bool, view):
     """Return the scene capture, reusing records that have not changed."""
-    key = (use_gp, bool(st.use_curves), depsgraph.view_layer.name, st.frame)
+    key = _capture_key(depsgraph, st, use_gp)
     if key != view.capture_key:
         view.capture_key = key
         view.capture = None
@@ -694,7 +711,8 @@ def _viewport_capture(depsgraph, st, use_gp: bool, view):
     return view.capture
 
 
-def _viewport_job(depsgraph, region, rv3d, space, view, *, suspended: bool = False):
+def _viewport_args(depsgraph, region, rv3d, space, view, *, suspended: bool = False):
+    """Arguments for render_frame that show the scene in a viewport."""
     scene = depsgraph.scene
     st = frame_settings(scene)
     st.supersample = 1
@@ -704,13 +722,56 @@ def _viewport_job(depsgraph, region, rv3d, space, view, *, suspended: bool = Fal
     w = max(1, int(region.width * k))
     h = max(1, int(region.height * k))
     cam = scene_graph.viewport_camera(rv3d, w, h, st.scene_scale)
-    return _ViewportJob(capture, cam, st, w, h)
+    return capture, cam, st, w, h
+
+
+def _viewport_job(depsgraph, region, rv3d, space, view, *, suspended: bool = False):
+    return _ViewportJob(*_viewport_args(depsgraph, region, rv3d, space, view, suspended=suspended))
+
+
+def _render_live(depsgraph, region, rv3d, space, view) -> bool:
+    """Draw the new camera position straight away, if only the camera changed and it's quick enough.
+
+    Returns False if it wasn't, and the caller should render in the background.
+    """
+    st = frame_settings(depsgraph.scene)
+    use_gp = _viewport_use_gp(depsgraph.view_layer, space, st)
+    if (
+        not view.live
+        or view.capture is None
+        or view.capture is not view.live_capture
+        or view.capture_key != _capture_key(depsgraph, st, use_gp)
+        or renderer_mod.is_busy()
+    ):
+        return False
+    view.cancel()
+    deadline = time.perf_counter() + LIVE_FRAME_LIMIT
+
+    def check():
+        if time.perf_counter() > deadline:
+            raise Cancelled
+
+    args = _viewport_args(depsgraph, region, rv3d, space, view)
+    try:
+        view.image, _ = renderer_mod.render_frame(*args, want_depth=False, check=check)
+    except Cancelled:
+        view.live = False
+        return False
+    except Exception:
+        traceback.print_exc()
+        view.live = False
+        return False
+    view.transparent = bool(args[2].transparent)
+    view.dirty = False
+    return True
 
 
 class _ViewportJob:
     """Renders a captured scene snapshot on a background thread."""
 
     def __init__(self, *args):
+        self.capture = args[0]
+        self.duration = 0.0
         self.image = None
         self.transparent = bool(args[2].transparent) if len(args) > 2 else False
         self.done = False
@@ -725,6 +786,7 @@ class _ViewportJob:
             raise Cancelled
 
     def _run(self, capture, cam, st, width, height):
+        start = time.perf_counter()
         try:
             rgba, _ = renderer_mod.render_frame(
                 capture,
@@ -735,6 +797,7 @@ class _ViewportJob:
                 want_depth=False,
                 check=self._check,
             )
+            self.duration = time.perf_counter() - start
             self.image = rgba
         except Cancelled:
             pass

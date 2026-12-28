@@ -51,12 +51,17 @@ scene-linear premultiplied RGBA + optional Depth (meters) -> engine.py
   threads, reusing a single cached `BlenderRenderer` (resized only on size
   changes) so compiled shader modules, textures, pipelines, and draw slots stay
   resident.
-- `view_draw` debounces camera changes (`VIEWPORT_DELAY = 0.2`), dispatches
+- When only the camera moves, `view_draw` renders the existing capture straight
+  away on the main thread (`_render_live`). This needs an earlier background
+  render of the same capture, which builds the camera-independent strokes. If a
+  frame takes longer than `LIVE_FRAME_LIMIT` (0.1 s), camera moves go back to the
+  steps below until a background render is quick enough or the scene changes.
+- Otherwise `view_draw` debounces changes (`VIEWPORT_DELAY = 0.2`), dispatches
   `_ViewportJob` on a background daemon thread, and polls from a main-thread
   timer so background threads never touch a freed `RenderEngine`. Per-viewport
   state lives in a module-level `_viewports` dict keyed by viewport pointer.
 - Optional `viewport_material_preview` drops `'RENDERED'` viewports to
-  `'MATERIAL'` on scene edits, timeline frame changes, or camera moves
+  `'MATERIAL'` on scene edits, timeline frame changes, or slow camera moves
   (deferred via `bpy.app.timers`), uses `depsgraph_update_post`,
   `frame_change_post`, and a monitor timer to debounce and render in the
   background, and restores `'RENDERED'` once the new frame is ready. When

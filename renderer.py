@@ -755,6 +755,11 @@ def shutdown() -> None:
             _cached_renderer = None
 
 
+def is_busy() -> bool:
+    """True while another thread is drawing."""
+    return _lock.locked()
+
+
 def _unproject_depth(depth_ndc: np.ndarray, proj_wgpu: np.ndarray) -> np.ndarray:
     """Convert WebGPU [0, 1] NDC depth to linear Blender camera distance in meters."""
     p22 = float(proj_wgpu[2, 2])

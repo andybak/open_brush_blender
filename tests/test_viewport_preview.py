@@ -213,6 +213,7 @@ class _FakeJob:
 
     def __init__(self, capture, cam, st, width, height):
         self.capture = capture
+        self.duration = 0.0
         self.cam = cam
         self.st = st
         self.width = width
@@ -389,8 +390,20 @@ class TestViewportMaterialPreview(unittest.TestCase):
             self.capture_calls.append((int(st.frame), bool(use_gpencil), None if dirty is None else set(dirty)))
             return SimpleNamespace(tag=f"cap_{len(self.capture_calls)}")
 
+        # How long a live frame takes, and what was drawn live
+        self.live_time = 1.0
+        self.live_frames = []
+
+        def fake_render(capture, cam, st, width, height, *, want_depth, check):
+            check()
+            self.clock[0] += self.live_time
+            check()
+            self.live_frames.append(capture)
+            return _px(0.1 * len(self.live_frames)), None
+
         self.patches = [
             mock.patch.object(self.engine.renderer_mod, "has_wgpu", return_value=True),
+            mock.patch.object(self.engine.renderer_mod, "render_frame", side_effect=fake_render),
             mock.patch.object(self.engine.renderer_mod, "shutdown"),
             mock.patch.object(self.engine, "_ViewportJob", _FakeJob),
             mock.patch.object(self.engine.scene_graph, "capture_scene", side_effect=fake_capture),
@@ -542,6 +555,53 @@ class TestViewportMaterialPreview(unittest.TestCase):
         self.assertEqual(rig.shading.type, 'RENDERED')
         self.assertFalse(view.suspended)
         self.assertEqual(len(self.capture_calls), 1)
+
+    def test_quick_camera_moves_are_drawn_live(self) -> None:
+        for preview in (True, False):
+            with self.subTest(preview=preview):
+                self.engine._clear_viewports()
+                _FakeJob.instances.clear()
+                self.live_frames.clear()
+                rig = _make_rig(self.bpy, preview=preview)
+                eng = self._new_engine()
+                view = self._initial_render(rig, eng)
+                self.live_time = 0.02
+                for i in range(1, 4):
+                    _orbit(rig.rv3d, i)
+                    eng.view_draw(rig.context, rig.depsgraph)
+                    self.assertEqual(len(self.live_frames), i)
+                    self.assertAlmostEqual(float(view.image[0, 0, 0]), 0.1 * i, places=5)
+                    self.assertFalse(view.dirty)
+                    self.timers.run_all_once()
+                    self.assertEqual(rig.shading.type, 'RENDERED')
+                self.assertTrue(all(c is view.capture for c in self.live_frames))
+                self.assertEqual(len(_FakeJob.instances), 1)
+
+                # A scene edit isn't drawn live, even with the camera moving
+                rig.depsgraph.updates = [_mesh_update()]
+                eng.view_update(rig.context, rig.depsgraph)
+                _orbit(rig.rv3d, 9)
+                eng.view_draw(rig.context, rig.depsgraph)
+                self.assertEqual(len(self.live_frames), 3)
+                self.timers.run_all_once()
+                self.assertEqual(rig.shading.type, 'MATERIAL' if preview else 'RENDERED')
+
+    def test_slow_camera_moves_stop_being_live(self) -> None:
+        rig = _make_rig(self.bpy, preview=False)
+        eng = self._new_engine()
+        view = self._initial_render(rig, eng)
+        for duration, live in ((0.5, False), (0.02, True)):
+            _orbit(rig.rv3d, duration)
+            eng.view_draw(rig.context, rig.depsgraph)  # Too slow, so waits for the camera to stop
+            self.assertTrue(view.dirty)
+            self.assertFalse(view.live)
+            self.clock[0] += self.engine.VIEWPORT_DELAY + 0.05
+            eng.view_draw(rig.context, rig.depsgraph)
+            job = _FakeJob.instances[-1]
+            job.image, job.duration, job.done = _px(), duration, True
+            eng.view_draw(rig.context, rig.depsgraph)
+            self.assertEqual(view.live, live)
+        self.assertEqual(self.live_frames, [])
 
     def test_settings_edit_stays_in_rendered(self) -> None:
         rig = _make_rig(self.bpy, preview=True)

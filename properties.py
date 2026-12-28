@@ -124,7 +124,7 @@ class OpenBrushSettings(PropertyGroup):
         name="Material Preview While Updating",
         default=True,
         description=(
-            "Drop the 3D viewport to Material Preview during scene edits and camera orbits, "
+            "Drop the 3D viewport to Material Preview during scene edits, and camera moves that are too slow to draw live, "
             "and restore Rendered mode once the new frame is ready"
         ),
     )

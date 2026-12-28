@@ -1318,6 +1318,8 @@ def build_draw_items(capture, cam, st, check=None, progress=None) -> Tuple[List[
         s_idx = 0
         for layer in gp.layers:
             for stroke in layer:
+                if check is not None:
+                    check()
                 if st.gp_fills and stroke.show_fill and not stroke.mat.fill_holdout:
                     fill_item = _gp_fill_item(stroke, st.scene_scale)
                     if fill_item is not None:
