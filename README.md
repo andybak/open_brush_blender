@@ -29,7 +29,7 @@ Transform** in the Open Brush panel so AgX/Filmic do not alter brush colors.
 
 ## Live drawing from Open Brush
 
-For Blender 4.5 or later, enable the [Open Brush add-on](https://github.com/icosa-foundation/blender-tilt-importer).
+For Blender 4.5 or later, enable the [Open Brush add-on](https://github.com/icosa-foundation/blender-open-brush).
 It creates live strokes the same way as strokes from `.tilt` files. Enable this add-on too for
 **Mesh** geometry or **Open Brush** rendering. Only the latter requires wgpu.
 
@@ -54,12 +54,12 @@ The **Auto** format requests binary from compatible Open Brush builds
 and falls back to legacy text. Binary and full JSON strokes carry the original
 seed, pointer size, scale and point times. With legacy text, randomized brushes
 and particle spacing can differ from a saved sketch. See the
-[format and receiver examples](https://github.com/icosa-foundation/blender-tilt-importer/blob/main/live_painting/README.md#stroke-format).
+[format and receiver examples](https://github.com/icosa-foundation/blender-open-brush/blob/main/live_painting/README.md#stroke-format).
 
 ## Features
 
 - **Imported .tilt sketches** use the same brush generator for Mesh and
-  Grease Pencil with the [Open Brush add-on](https://github.com/icosa-foundation/blender-tilt-importer).
+  Grease Pencil with the [Open Brush add-on](https://github.com/icosa-foundation/blender-open-brush).
   Choose **Open Brush** in its Render Engine menu. Tagged brush
   meshes use their indexed geometry and shader attributes directly, bypassing
   generic mesh contours. Grease Pencil replays recorded pointer data and
