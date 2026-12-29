@@ -9,20 +9,9 @@ Tested with Blender 5.2 on macOS and Blender 5.3 (targets 4.2+).
 
 ## Install
 
-Put this folder (or a symlink to it) in Blender's `scripts/addons` directory as
-`open_brush_blender`, and enable **Open Brush Render Engine** in
-*Preferences > Add-ons*.
-
-In the add-on's preferences, click **Install GPU Support (wgpu)** to install
-`wgpu` into Blender's user `scripts/modules` folder using `--no-deps` (so
-Blender's bundled NumPy is not shadowed). Or install manually:
-
-```bash
-/Applications/blender-5.3/Blender.app/Contents/Resources/5.3/python/bin/python3.13 \
-  -m pip install --no-deps \
-  --target "$HOME/Library/Application Support/Blender/5.3/scripts/modules" \
-  wgpu cffi pycparser rubicon-objc
-```
+To use this with Open Brush sketches, follow the
+[Open Brush for Blender guide](https://github.com/icosa-foundation/blender-open-brush#install). It installs this
+add-on with everything it needs, including GPU support.
 
 Then choose **Open Brush** as the Render Engine. Click **Use Standard View
 Transform** in the Open Brush panel so AgX/Filmic do not alter brush colors.
@@ -31,7 +20,7 @@ Transform** in the Open Brush panel so AgX/Filmic do not alter brush colors.
 
 For Blender 4.5 or later, enable the [Open Brush add-on](https://github.com/icosa-foundation/blender-open-brush).
 It creates live strokes the same way as strokes from `.tilt` files. Enable this add-on too for
-**Mesh** geometry or **Open Brush** rendering. Only the latter requires wgpu.
+**Mesh** geometry or **Open Brush** rendering.
 
 1. Open the 3D Viewport sidebar with **N** and select **Open Brush**.
 2. Choose **Geometry** and **Render Engine** independently. **Keep Current**
@@ -94,6 +83,27 @@ and particle spacing can differ from a saved sketch. See the
   rendered 3D viewport.
 - **Zero Pillow dependency**: Includes a pure-Python/NumPy PNG decoder
   (`png_loader.py`) so all 86 vendored brush textures load inside Blender.
+
+## Install from source
+
+Put this folder (or a symlink to it) in Blender's `scripts/addons` directory as
+`open_brush_blender`, and enable **Open Brush Render Engine** in
+*Preferences > Add-ons*.
+
+In the add-on's preferences, click **Install GPU Support (wgpu)** to install
+`wgpu` into Blender's user `scripts/modules` folder using `--no-deps` (so
+Blender's bundled NumPy is not shadowed). Or install manually:
+
+```bash
+/Applications/blender-5.3/Blender.app/Contents/Resources/5.3/python/bin/python3.13 \
+  -m pip install --no-deps \
+  --target "$HOME/Library/Application Support/Blender/5.3/scripts/modules" \
+  wgpu cffi pycparser rubicon-objc
+```
+
+To build packages that include wgpu, run
+`python tools/build_extension.py --blender /path/to/blender`. The versions are listed in
+[tools/wheels.txt](tools/wheels.txt).
 
 ## Sync Upstream
 
