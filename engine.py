@@ -396,7 +396,7 @@ class OpenBrushRenderEngine(bpy.types.RenderEngine):
         if not renderer_mod.has_wgpu():
             self.report(
                 {'ERROR'},
-                "Open Brush: wgpu is not installed. Click 'Install GPU Support (wgpu)' in Add-on Preferences.",
+                "Open Brush: GPU support (wgpu) is missing. See this add-on's preferences for how to fix it.",
             )
             return
 

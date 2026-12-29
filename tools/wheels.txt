@@ -1,0 +1,19 @@
+# Libraries bundled by build_extension.py: SHA-256, then where PyPI has the file.
+# cp311 is for Blender 4.2 to 5.0, cp313 for 5.1 and later.
+c8d2c9fd1f2d16f780d15127abb050d13d1a76c03a4bd87d7e4980e45e511e12  https://files.pythonhosted.org/packages/70/d2/16d99a0c4948febc0ebd133a13b2f688ff7f8cb04da971e1128872ce0c03/cffi-2.1.1-cp311-cp311-macosx_10_15_x86_64.whl
+398aff33cee2767e3e781d2554c54bd0dff386bb437581e0d8011fde1a942ec1  https://files.pythonhosted.org/packages/cd/95/31b535a9f0220ae9f357de4a08d57ce89cb417653c2fd9f075f50822a388/cffi-2.1.1-cp311-cp311-macosx_11_0_arm64.whl
+34e261f78cb6ceaaa36f42f2613f4380d94d9c759a9c73c769ee6e0247364632  https://files.pythonhosted.org/packages/f7/a4/4399daaf8f7dfee9d7c3327fdb0426ee041cc63edc358b93911ceb2bfc7a/cffi-2.1.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+42f6930c31dc7f50732c9ae793c2786c7b6b044195967bbdde40bb9be81c4cc0  https://files.pythonhosted.org/packages/73/c0/77ba02423c2f7d7091143c45cd49e0e6575c4c1967394bb542bd923a9b74/cffi-2.1.1-cp311-cp311-win_amd64.whl
+c7659f22557c5a0bc4855cd635f55edec690cc008a40768527762cb9fb263455  https://files.pythonhosted.org/packages/7c/47/9f1f85f9672ceda4984dc6c4f8824e8558992a2972c3d3c81fb8eb28d4ba/cffi-2.1.1-cp311-cp311-win_arm64.whl
+9d2055050ea716bd38b7f7f1579c275386646b4894c155a3e2f3cd62ed41b7c6  https://files.pythonhosted.org/packages/a7/46/2e5fdde8555706dd98139a910ca11be02809f3f605ce956f655d0214e100/cffi-2.1.1-cp313-cp313-macosx_10_15_x86_64.whl
+19ee6127ee34de7d83ce3d371ebc5ed91addbdcc39f9ab15ce4eb35a4e534971  https://files.pythonhosted.org/packages/55/41/4c7042f317b9217502988f0873af87e16ad606dc20f84e546e3e6ce9764c/cffi-2.1.1-cp313-cp313-macosx_11_0_arm64.whl
+a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2  https://files.pythonhosted.org/packages/95/95/86342356ff5953b3fb06f7ef7c5bee212d45e770abc7218d451b9148313c/cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+1aa5645c30469b09530c4ebca77ebf8f17618293c58f8549cb1a543a50236e7d  https://files.pythonhosted.org/packages/60/a6/8b149b2c3f2e11aaa1618ef64500b45f50f22c57a977a4dff1aff1f91042/cffi-2.1.1-cp313-cp313-win_amd64.whl
+63bbfd5ded17c4840ac07cd8f1c21ba9d9708141f840b324f422f41b207e3973  https://files.pythonhosted.org/packages/01/9a/11f687cb39d6a3504060d5242f04f48c735afb4d3d533958a20594890cb2/cffi-2.1.1-cp313-cp313-win_arm64.whl
+a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e  https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl
+0b6f34a3c057ba508644a38c397b5307080f9d9cf516dad6d875e4f44c930422  https://files.pythonhosted.org/packages/24/4c/2874df767ccfc7eadfe424d332aa5a2b0fc18ff0d153eed2f6e264c77c16/rubicon_objc-0.6.0-py3-none-any.whl
+486896116cc2256b95614808b18052c81ab997f98dff5558446068a37f2404ea  https://files.pythonhosted.org/packages/97/49/87ca16b45e79491803e19490566be4a56dd8667c389ee675ffe5a8de1273/wgpu-0.33.0-py3-none-macosx_10_9_x86_64.whl
+ab0e1da941ca6b7a06f3ff28863045d4ca2122d0b176eb81b0ed4503f2b7a4c1  https://files.pythonhosted.org/packages/94/36/b5652fa7e44e33ac476b2a74a2236bbe69fd6d712056dc717db4ff28120a/wgpu-0.33.0-py3-none-macosx_11_0_arm64.whl
+5e13ce9f94350f7c70de9edb0fd2843dd38f474fac5aaaca01611ef6dc011c96  https://files.pythonhosted.org/packages/2b/c6/67fcf94c78fd6006529887b43ca99e6ecbdbfb6df100cd4d85b4627402ac/wgpu-0.33.0-py3-none-manylinux_2_28_x86_64.whl
+8f17bd24115d74657234eacd5410d7cc1e6b6366ef9ff515e99d7463e17e8895  https://files.pythonhosted.org/packages/c8/b0/92c91610b14158f53b2b4cb213ace4fd017fd87822c96c2ec46936709617/wgpu-0.33.0-py3-none-win_amd64.whl
+a55c3747c5463ad99826debeb3f719608cc1414ee56df266609ee1a205b4299f  https://files.pythonhosted.org/packages/71/54/247867e00c3b8fe4798c9fd4e14a12a8ea6394133499b23a4614cecd8aea/wgpu-0.33.0-py3-none-win_arm64.whl

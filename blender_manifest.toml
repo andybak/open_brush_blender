@@ -1,0 +1,22 @@
+schema_version = "1.0.0"
+
+id = "open_brush_render_engine"
+version = "0.2.0"
+name = "Open Brush Render Engine"
+tagline = "Render with Open Brush's real brush shapes and shaders"
+maintainer = "Icosa Foundation"
+type = "add-on"
+website = "https://github.com/andybak/open_brush_blender/tree/stroke-normals"
+tags = ["Render", "Grease Pencil"]
+blender_version_min = "4.2.0"
+
+# The brush shapes, shaders and textures in openbrush/ come from Open Brush, which is Apache-2.0
+license = ["SPDX:GPL-3.0-or-later", "SPDX:Apache-2.0"]
+copyright = ["2026 Nick Fox-Gieg", "2020 The Tilt Brush Authors", "2021 The Open Brush Authors"]
+
+# tools/build_extension.py adds the platforms and the wgpu wheels
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/", "/.git*", "/*.zip", "/tests/", "/tools/", "/third_party/", "/ARCHITECTURE.md", "/REPORT.md",
+]

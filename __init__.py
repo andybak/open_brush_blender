@@ -4,7 +4,7 @@
 bl_info = {
     "name": "Open Brush Render Engine",
     "author": "Nick Fox-Gieg",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "Render Properties > Render Engine > Open Brush",
     "description": "Renders Blender scenes with Open Brush deterministic stroke geometry and WGSL shaders via wgpu",

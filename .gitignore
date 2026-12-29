@@ -8,3 +8,5 @@ Temp/
 .vs/
 venv/
 .venv/
+
+dist/

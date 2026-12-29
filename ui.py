@@ -24,6 +24,9 @@ GPU_PACKAGES = ("wgpu>=0.19", "cffi>=1.15.0", "pycparser") + (
     ("rubicon-objc>=0.4.1",) if sys.platform == "darwin" else ()
 )
 
+# Extension builds include wgpu, which Blender installs with the add-on
+GPU_BUNDLED = os.path.isdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "wheels"))
+
 EXCLUDE_PANELS = {'VIEWLAYER_PT_filter', 'VIEWLAYER_PT_layer_passes', 'RENDER_PT_freestyle'}
 INCLUDE_PANELS = (
     'EEVEE_MATERIAL_PT_context_material',
@@ -117,6 +120,13 @@ def _pip_install(args):
     return target
 
 
+def _draw_gpu_fix(layout):
+    if GPU_BUNDLED:
+        layout.label(text="Restart Blender. If that doesn't help, reinstall this add-on.")
+    else:
+        layout.operator(OPENBRUSH_OT_install_gpu.bl_idname, icon='IMPORT')
+
+
 class OPENBRUSH_OT_install_gpu(Operator):
     bl_idname = "openbrush.install_gpu"
     bl_label = "Install GPU Support (wgpu)"
@@ -148,12 +158,13 @@ class OpenBrushPreferences(AddonPreferences):
             label = f"wgpu {wgpu_ver} (installed)" if wgpu_ver else "wgpu (installed)"
             col.label(text=label, icon='CHECKMARK')
         else:
-            col.label(text="wgpu is not installed (required for rendering)", icon='ERROR')
+            col.label(text="GPU support (wgpu) is missing. Rendering needs it.", icon='ERROR')
         col.label(
             text=f"Vendored catalog: {len(BRUSH_ITEMS)} stroke brushes, {len(SHADER_ITEMS)} WGSL shaders",
             icon='INFO',
         )
-        box.operator(OPENBRUSH_OT_install_gpu.bl_idname, icon='IMPORT')
+        if not (GPU_BUNDLED and has_wgpu()):
+            _draw_gpu_fix(box)
 
 
 class OPENBRUSH_OT_standard_view(Operator):
@@ -287,8 +298,8 @@ class OPENBRUSH_PT_render(_RenderPanel, Panel):
         st = scene.openbrush
         if not has_wgpu():
             box = layout.box()
-            box.label(text="wgpu is not installed", icon='ERROR')
-            box.operator(OPENBRUSH_OT_install_gpu.bl_idname, icon='IMPORT')
+            box.label(text="GPU support (wgpu) is missing", icon='ERROR')
+            _draw_gpu_fix(box)
         if scene.view_settings.view_transform not in {'Standard', 'Raw'}:
             box = layout.box()
             box.label(text=f"{scene.view_settings.view_transform} alters brush colors", icon='INFO')
