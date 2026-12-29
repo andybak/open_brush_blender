@@ -27,7 +27,8 @@ def replay_stroke(brush, positions, orientations, pressures, timestamps, *, size
         points.append(ControlPoint(Vec3(*p), q, float(pressure), int(timestamp)))
     line.m_ControlPoints = points
     line.m_ControlPointsToDrop = [False] * len(points)
-    mesh = Pointer(canvas).RecreateLineFromMemory(line)
+    pointer = Pointer(canvas)
+    mesh = pointer.RecreateLineFromMemory(line)
     if mesh is None or not mesh.num_verts or not mesh.num_tris:
         return None
     if point_colors is not None:
@@ -36,6 +37,11 @@ def replay_stroke(brush, positions, orientations, pressures, timestamps, *, size
         colors = np.ones((mesh.num_verts, 4), dtype=np.float32)
         if mesh.colors is not None:
             colors[:, 3] = mesh.colors[:, 3] / 255.0
+        blend = getattr(pointer.m_LastRecreatedBrush, "BlendPointColors", None)
+        if blend is not None:
+            colors[:, :3] = blend(point_colors)
+            mesh.colors = colors
+            return mesh
         step = max(1, 1_000_000 // len(positions))
         for start in range(0, mesh.num_verts, step):
             delta = mesh.vertices[start:start + step, None] - positions

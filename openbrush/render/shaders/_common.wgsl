@@ -15,7 +15,7 @@
 //   offset 200: time       f32     (4 bytes; seconds, _Time.y)
 //   offset 204: pad        f32     (4 bytes)
 //
-// Bind group 1 — Material uniform (848 bytes = 53 * vec4f):
+// Bind group 1 — Material uniform (896 bytes = 56 * vec4f):
 //   Every property declared by any Unity shader Properties block in the repo
 //   appears as vec4f `p_<PropertyName>`. Host packing:
 //     Float/Int/Range -> (v, 0, 0, 0)
@@ -76,6 +76,7 @@ struct Frame {
 
 struct Material {
     p__AlphaMask: vec4f,
+    p__AlphaMultiply: vec4f,
     p__BaseGain: vec4f,
     p__Bulge: vec4f,
     p__BumpMap: vec4f,
@@ -91,6 +92,7 @@ struct Material {
     p__DisplacementExponent: vec4f,
     p__DisplacementIntensity: vec4f,
     p__Dissolve: vec4f,
+    p__EdgeFadeoff: vec4f,
     p__EmissionGain: vec4f,
     p__EmissionScroll1: vec4f,
     p__EmissionScroll2: vec4f,
@@ -114,6 +116,7 @@ struct Material {
     p__ScrollRate: vec4f,
     p__SecondaryTex: vec4f,
     p__Shininess: vec4f,
+    p__SoftMultiply: vec4f,
     p__SparkleRate: vec4f,
     p__SpecColor: vec4f,
     p__SpecTex: vec4f,

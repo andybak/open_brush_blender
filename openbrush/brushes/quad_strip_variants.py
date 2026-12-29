@@ -374,6 +374,47 @@ class QuadStripBrushStretchUV(QuadStripBrush):
 
 
 # ----------------------------------------------------------------------
+# LineWithFadeBrush
+# ----------------------------------------------------------------------
+class LineWithFadeBrush(QuadStripBrushStretchUV):
+    """Port of LineWithFadeBrush.cs. Fades in across the first solid and out across the last."""
+
+    def InitBrush(self, desc, localPointerXf: TrTransform):
+        super().InitBrush(desc, localPointerXf)
+        self._restore_from = -1
+        self._restore_initial_quad = -1
+
+    init_brush = InitBrush
+
+    def UpdateUVsForSegment(self, iSegmentBack: int, iSegmentFront: int, size: float):
+        super().UpdateUVsForSegment(iSegmentBack, iSegmentFront, size)
+        quads_per_solid = 2 if self.m_EnableBackfaces else 1
+        first = max(0, self.m_InitialQuadIndex // quads_per_solid)
+        end = min(self.m_LeadingQuadIndex, self.m_NumQuads) // quads_per_solid
+        if end <= first:
+            return
+        if self._restore_initial_quad != self.m_InitialQuadIndex:
+            self._restore_initial_quad = self.m_InitialQuadIndex
+            self._restore_from = first
+        trailing, leading = (0, 2, 3), (1, 4, 5)
+        self._set_alpha(first, trailing, 0)
+        for solid in range(self._restore_from, end - 1):
+            self._set_alpha(solid, trailing + leading, 255)
+        self._set_alpha(end - 1, leading, 0)
+        self._restore_from = end - 1
+
+    update_uvs_for_segment = UpdateUVsForSegment
+
+    def _set_alpha(self, solid: int, corners: Tuple[int, ...], alpha: int):
+        colors = self.m_Geometry.m_Colors
+        start = solid * self.Stride
+        for corner in corners:
+            colors[start + corner] = colors[start + corner].with_alpha(alpha)
+        if self.m_EnableBackfaces:
+            self.MirrorQuadFace(colors, start)
+
+
+# ----------------------------------------------------------------------
 # QuadStripUnitizedUVBrush
 # ----------------------------------------------------------------------
 class QuadStripUnitizedUVBrush(QuadStripBrush):
@@ -461,5 +502,6 @@ class QuadStripUnitizedUVBrush(QuadStripBrush):
 __all__ = [
     "QuadStripBrushDistanceUV",
     "QuadStripBrushStretchUV",
+    "LineWithFadeBrush",
     "QuadStripUnitizedUVBrush",
 ]

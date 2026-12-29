@@ -227,6 +227,76 @@
       "_MainTex"
     ]
   },
+  "Brush/Darken": {
+    "name": "Brush/Darken",
+    "path": "Assets/Shaders/Darken.shader",
+    "properties": [
+      {
+        "default": "\"white\" {}",
+        "description": "Texture",
+        "name": "_MainTex",
+        "type": "2D",
+        "type_spec": "2D"
+      },
+      {
+        "default": "1",
+        "description": "Opacity",
+        "name": "_Opacity",
+        "type": "Range",
+        "type_spec": "Range(0, 1)"
+      },
+      {
+        "default": "1",
+        "description": "Alpha Multiply",
+        "name": "_AlphaMultiply",
+        "type": "Range",
+        "type_spec": "Range(0, 4)"
+      },
+      {
+        "default": "0.1",
+        "description": "Softness",
+        "name": "_SoftMultiply",
+        "type": "Range",
+        "type_spec": "Range(0,1)"
+      },
+      {
+        "default": "1",
+        "description": "Dissolve",
+        "name": "_Dissolve",
+        "type": "Range",
+        "type_spec": "Range(0, 1)"
+      },
+      {
+        "default": "0",
+        "description": "Clip Start",
+        "name": "_ClipStart",
+        "type": "Float",
+        "type_spec": "Float"
+      },
+      {
+        "default": "-1",
+        "description": "Clip End",
+        "name": "_ClipEnd",
+        "type": "Float",
+        "type_spec": "Float"
+      },
+      {
+        "default": "0.1",
+        "description": "Edge Fadeoff",
+        "name": "_EdgeFadeoff",
+        "type": "Range",
+        "type_spec": "Range(0, 1)"
+      }
+    ],
+    "tags": {
+      "IgnoreProjector": "True",
+      "Queue": "Transparent",
+      "RenderType": "Transparent"
+    },
+    "texture_properties": [
+      "_MainTex"
+    ]
+  },
   "Brush/DiffuseDoubleSided": {
     "name": "Brush/DiffuseDoubleSided",
     "path": "Assets/Resources/Brushes/Shared/Shaders/DiffuseDoubleSided.shader",

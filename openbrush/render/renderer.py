@@ -229,6 +229,7 @@ SHADER_BLEND_OVERRIDES: Dict[str, str] = {
     "WaveformTube": "additive_min",
     "Drafting": "additive_min",
     "Slice": "alpha",
+    "Darken": "multiply",
     "Electricity": "additive_min",
 }
 

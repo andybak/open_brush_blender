@@ -25,10 +25,12 @@ from .layout_only import (
     SvgBrushScript,
 )
 from .master_brush import MasterBrush
+from .membrane import MembraneBrush
 from .midpoint_spray import MidpointPlusLifetimeSprayBrush
 from .particles import GeniusParticlesBrush, ParticleQuadData
 from .quad_strip import QuadStripBrush
 from .quad_strip_variants import (
+    LineWithFadeBrush,
     QuadStripBrushDistanceUV,
     QuadStripBrushStretchUV,
     QuadStripUnitizedUVBrush,
@@ -45,6 +47,7 @@ from .tube import TubeBrush
 BRUSH_CLASSES: Dict[str, Type[BaseBrushScript]] = {
     "QuadStripBrush": QuadStripBrush,
     "QuadStripBrushStretchUV": QuadStripBrushStretchUV,
+    "LineWithFadeBrush": LineWithFadeBrush,
     "QuadStripBrushDistanceUV": QuadStripBrushDistanceUV,
     "QuadStripUnitizedUVBrush": QuadStripUnitizedUVBrush,
     "FlatGeometryBrush": FlatGeometryBrush,
@@ -55,6 +58,7 @@ BRUSH_CLASSES: Dict[str, Type[BaseBrushScript]] = {
     "GeniusParticlesBrush": GeniusParticlesBrush,
     "HullBrush": HullBrush,
     "ConcaveHullBrush": ConcaveHullBrush,
+    "MembraneBrush": MembraneBrush,
     "SliceBrush": SliceBrush,
     "SquareBrush": SquareBrush,
     "Square3DPrintBrush": Square3DPrintBrush,
@@ -140,6 +144,7 @@ __all__ = [
     "ParticleQuadData",
     "HullBrush",
     "ConcaveHullBrush",
+    "MembraneBrush",
     "SliceBrush",
     "SquareBrush",
     "Square3DPrintBrush",
@@ -153,6 +158,7 @@ __all__ = [
     "QuadStripBrush",
     "QuadStripBrushDistanceUV",
     "QuadStripBrushStretchUV",
+    "LineWithFadeBrush",
     "QuadStripUnitizedUVBrush",
     "BRUSH_CLASSES",
     "LAYOUT_ONLY_BRUSH_CLASSES",

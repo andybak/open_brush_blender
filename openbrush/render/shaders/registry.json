@@ -91,6 +91,13 @@
     "notes": "Desktop/main branch, NOTOOLKIT, non-audio opaque (category blend lines commented out, ZWrite On); MidpointPlusLifetimeSpray uv1.xyz offsets and uv1.w birth time, GetTime().y lifetime, rgb *= pow(fmod(lifetime,1),3), world 1/5 quantization + normal phase displacement, o.color=2*color + yzxw*_BeatOutput.x (audio default 0), _MainTex ST in vertex, encodeHdr, clip/dissolve. AUDIO_REACTIVE lifetime/waveform, SELECTION_ON, HDR_EMULATED/HDR_SIMPLE and ODS omitted. Render 640x480 at time=0.75 (t=0 lifetime phase is zero/black): 179 unique RGBA, nonblack=0.1381."
   },
   {
+    "name": "Darken",
+    "source": "Assets/Shaders/Darken.shader",
+    "validated": true,
+    "render_png": null,
+    "notes": "Each stroke multiplies what's behind it, so strokes can be drawn in any order."
+  },
+  {
     "name": "DiamondHull",
     "source": "Assets/Resources/Brushes/Basic/DiamondHull/DiamondHull.shader",
     "validated": true,

@@ -7,7 +7,7 @@
 // rendered contribution matches (and opacity stays blending-relevant).
 // SHADER_SCRIPTING_ON clip/dissolve is ported from the included Brush.cginc
 // pragma. The undeclared uniform _DraftingVisibility01 is not part of the
-// extracted shader Properties / 53-property Material binding; it is fixed to
+// extracted shader Properties / 56-property Material binding; it is fixed to
 // its material-authored value 1.0 (Drafting.mat _Visibility01: 1).
 
 struct VOut {

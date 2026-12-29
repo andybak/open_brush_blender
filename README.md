@@ -53,9 +53,9 @@ and particle spacing can differ from a saved sketch. See the
   meshes use their indexed geometry and shader attributes directly, bypassing
   generic mesh contours. Grease Pencil replays recorded pointer data and
   caches view-independent stroke meshes between camera moves.
-- **100 vendored stroke-generating brushes** across QuadStrip, Flat, Thick,
-  Tube, Spray, MidpointPlusLifetimeSpray, GeniusParticles, Hull, Slice, Square,
-  and Tetra families, plus **74 WGSL shaders** (including multi-pass `Toon`,
+- **105 vendored stroke-generating brushes** across QuadStrip, Flat, Thick,
+  Tube, Spray, MidpointPlusLifetimeSpray, GeniusParticles, Hull, Membrane, Slice, Square,
+  and Tetra families, plus **75 WGSL shaders** (including multi-pass `Toon`,
   `TubeToonInverted`, and `Electricity`).
 - **Meshes**: Shade faces with any Open Brush WGSL shader (`Shader`), write
   depth-only occlusion (`Occlude`), or skip (`None`). Generate Open Brush

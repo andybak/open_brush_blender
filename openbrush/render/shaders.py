@@ -182,7 +182,7 @@ def is_shader_ported(name: Optional[str]) -> bool:
 # wgpu layout helpers (shared by validation and renderer)
 # ---------------------------------------------------------------------------
 FRAME_SIZE = 208  # 3 * 64 + 8 + 4 + 4 bytes
-MATERIAL_SIZE = 848  # 53 * vec4f
+MATERIAL_SIZE = 896  # 56 * vec4f
 
 TEXTURE_SLOTS: Tuple[Tuple[str, int], ...] = (
     ("_MainTex", 0),
