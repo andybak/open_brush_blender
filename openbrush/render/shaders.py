@@ -49,7 +49,6 @@ SHADER_CULL_MODES: Dict[str, str] = {
     "LoftedHueShift": "back",
     "HypercolorSingleSided": "back",
     "WigglyGraphiteSingleSided": "back",
-    "DiamondHull": "back",
     "MylarTube": "back",
     "MarbledRainbow": "back",
     "BlocksPaper": "back",

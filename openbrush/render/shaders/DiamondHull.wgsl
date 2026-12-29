@@ -1,14 +1,12 @@
-// Port of Assets/Resources/Brushes/Basic/DiamondHull/DiamondHull.shader
-// Desktop/main branch: surface surf StandardSpecular vertex:vert nofog,
-// Blend One One, Cull Off ZWrite Off, NOTOOLKIT, SHADER_SCRIPTING_ON
-// clip/dissolve. AUDIO_REACTIVE / SELECTION_ON / mobile variants omitted.
-// Morpho thin-film diffraction (rs/rp/ts/tp/thinFilmReflectance/
-// GetDiffraction) is fully ported. Noise.cginc include is unused by surf.
-//
-// Surface compiler defaults o.Normal to tangent-space (0,0,1) since surf()
-// never assigns it; the source's direct o.Normal reads therefore contribute
-// x=y=0 to the texture UV and I=(0,0,1) to GetDiffraction. Lighting uses the
-// mesh world normal (same convention as other un-normal-mapped surface ports).
+// Port of DiamondHull.shadergraph from Open Brush's open-brush-unity-tools package
+// (Runtime/Shaders/6_StandardSpecials/DiamondHull), which replaced DiamondHull.shader.
+// Specular workflow, additive, both sides drawn, no depth write.
+// SHADER_SCRIPTING_ON clip/dissolve and _Opacity are kept from the older shader.
+// Audio, selection and ambient occlusion are omitted.
+
+// Settings from DiamondHull.mat
+const DH_SIZE: f32 = 0.21;
+const DH_SCROLL: f32 = 0.152 / 6.0;
 
 fn dh_rs(n1: f32, n2: f32, cos_i: f32, cos_t: f32) -> f32 {
     return (n1 * cos_i - n2 * cos_t) / (n1 * cos_i + n2 * cos_t);
@@ -75,7 +73,7 @@ fn get_diffraction(thick_tex: vec3f, I: vec3f, N: vec3f) -> vec3f {
     let nfilm: f32 = 1.3;
     let ninternal: f32 = 1.0;
 
-    let cos0 = abs(dot(I, N));
+    let cos0 = max(abs(dot(I, N)), 1e-4);
     let t = (thick_tex.x + thick_tex.y + thick_tex.z) / 3.0;
     let thick = thickness_min * (1.0 - t) + thickness_max * t;
 
@@ -96,10 +94,6 @@ struct VOut {
 @vertex
 fn vs_main(in: VIn, @builtin(vertex_index) vid: u32) -> VOut {
     var o: VOut;
-    // PrepForOds no-op. Input color is passed through as sRGB (the odd
-    // o.color = TbVertToSrgb(o.color) line is a no-op under NOTOOLKIT before
-    // UNITY_INITIALIZE_OUTPUT zeroes the Input struct; Input.color autolinks
-    // from the appdata vertex color).
     let wp = model_point(in.pos);
     o.pos = frame.view_proj * vec4f(wp, 1.0);
     o.world_pos = wp;
@@ -124,24 +118,22 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
     let view_dir = normalize(camera_pos_ws() - in.world_pos);
     let world_normal = normalize(in.world_normal);
 
-    var rim = 1.0 - abs(dot(view_dir, world_normal));
-    rim *= 1.0 - pow(rim, 5.0);
-
-    let I = camera_pos_ws() - in.world_pos;
-    rim = mix(
-        rim,
+    // Rim.shadersubgraph
+    let facing = dot(view_dir, world_normal);
+    let fresnel = 1.0 - saturate(facing);
+    let fresnel5 = pow(fresnel, 5.0);
+    let rim = mix(
+        10.0 * fresnel5 * (1.0 - fresnel5) + fresnel * (1.0 - fresnel),
         150.0,
-        1.0 - saturate(abs(dot(normalize(I), world_normal)) / 0.1),
+        1.0 - saturate(abs(facing) / 0.15),
     );
 
-    // o.Normal defaults to tangent-space (0,0,1) -> x=y=0 in the UV lookup.
-    let noise_x = rim + get_time_override().x * 0.3;
-    let thick_tex = textureSample(t_MainTex, s_linear, vec2f(noise_x, rim)).xyz;
-    let diffraction = get_diffraction(thick_tex, vec3f(0.0, 0.0, 1.0), view_dir);
+    let uv = DH_SIZE * rim + world_normal.xy + vec2f(get_time_override().y * DH_SCROLL, 0.0);
+    let thick_tex = textureSample(t_MainTex, s_linear, uv).xyz;
+    let diffraction = get_diffraction(thick_tex, world_normal, view_dir);
 
-    var emission = rim * in.color.rgb * diffraction * 0.5
-        + rim * diffraction * 0.25;
-    var specular = srgb_to_native(in.color).rgb * clamp(diffraction, vec3f(0.0), vec3f(1.0));
+    var emission = rim * diffraction * (in.color.rgb + 0.25);
+    var specular = in.color.rgb * clamp(diffraction, vec3f(0.0), vec3f(1.0)) * 0.5;
 
     let opacity = material.p__Opacity.x;
     emission *= opacity;

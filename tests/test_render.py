@@ -253,6 +253,19 @@ class RenderEngineTest(unittest.TestCase):
         self.assertEqual(b.shape, (180, 320, 4))
         self.assertTrue(np.isfinite(b).all())
 
+    def test_ortho_view_direction(self):
+        """A flat surface is seen from the same direction all over, so rim effects don't change across it."""
+        sc = empty_scene(width=160, height=120, location=(0.0, -6.0, 0.0))
+        sc.camera.data.type = 'ORTHO'
+        sc.camera.data.ortho_scale = 4.0
+        sc.openbrush.mesh_strokes = 'NONE'
+        sc.openbrush.mesh_surface = 'SHADER'
+        sc.openbrush.surface_shader = "DiamondHull"
+        bpy.ops.mesh.primitive_plane_add(size=20.0, rotation=(math.pi / 2 - 1.0, 0.0, 0.0))
+        img = render("ortho_rim")[..., :3]
+        self.assertGreater(float(img.max()), 0.02)
+        self.assertLess(float(np.ptp(img, axis=(0, 1)).max()), 0.02)
+
     def test_mesh_occlude_hides_stroke_behind(self):
         sc = empty_scene(width=160, height=120, location=(0.0, -6.0, 0.0))
         # Stroke running horizontally behind the occluder at y = +1.0

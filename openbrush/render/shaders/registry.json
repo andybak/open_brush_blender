@@ -102,7 +102,7 @@
     "source": "Assets/Resources/Brushes/Basic/DiamondHull/DiamondHull.shader",
     "validated": true,
     "render_png": "examples/output/shaders/DiamondHull.png",
-    "notes": "Desktop/main StandardSpecular additive (Blend One One) surface port with full morpho thin-film interference (rs/rp/ts/tp/thinFilmReflectance/GetDiffraction), rim/150 hard-spec boost, _TimeOverride texture UV animation, _Opacity, SHADER_SCRIPTING_ON clip/dither, Cull Back via SHADER_CULL_MODES; AUDIO_REACTIVE/SELECTION_ON/mobile omitted. Uses ported HullBrush geometry."
+    "notes": "Port of Open Brush's current DiamondHull.shadergraph (thin-film interference, Rim subgraph, texture shifted by the world normal), additive with both sides drawn; audio, selection and ambient occlusion omitted. Uses ported HullBrush and MembraneBrush geometry."
   },
   {
     "name": "DiffuseDoubleSided",

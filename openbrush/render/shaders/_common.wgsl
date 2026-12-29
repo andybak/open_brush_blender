@@ -494,15 +494,21 @@ fn frame_row(m: mat4x4f, r: i32) -> vec4f {
     return vec4f(m[0][r], m[1][r], m[2][r], m[3][r]);
 }
 
+// The direction the camera looks in. Orthographic projections leave row 3 empty, but their depth increases along it.
+fn camera_forward_ws() -> vec3f {
+    let r2 = frame_row(frame.view_proj, 2);
+    let r3 = frame_row(frame.view_proj, 3);
+    let l3 = length(r3.xyz);
+    return select(r2.xyz / max(length(r2.xyz), 1e-9), r3.xyz / max(l3, 1e-9), l3 > 1e-6);
+}
+
 // Returns mat3x3f with columns (camera_right_ws, camera_up_ws, camera_forward_ws).
 fn camera_basis_ws() -> mat3x3f {
     let r0 = frame_row(frame.view_proj, 0);
     let r1 = frame_row(frame.view_proj, 1);
-    let r3 = frame_row(frame.view_proj, 3);
     let rt = normalize(vec3f(r0.x, r0.y, r0.z));
     let up = normalize(vec3f(r1.x, r1.y, r1.z));
-    let fwd = normalize(vec3f(r3.x, r3.y, r3.z));
-    return mat3x3f(rt, up, fwd);
+    return mat3x3f(rt, up, camera_forward_ws());
 }
 
 fn camera_pos_ws() -> vec3f {
@@ -517,10 +523,11 @@ fn camera_pos_ws() -> vec3f {
     let l3 = length(p3);
     let rt = select(vec3f(1.0, 0.0, 0.0), p0 / max(l0, 1e-9), l0 > 1e-9);
     let up = select(vec3f(0.0, 1.0, 0.0), p1 / max(l1, 1e-9), l1 > 1e-9);
-    let fwd = select(vec3f(0.0, 0.0, -1.0), p3 / max(l3, 1e-9), l3 > 1e-9);
+    let fwd = camera_forward_ws();
     let st = -r0.w / max(l0, 1e-9);
     let ut = -r1.w / max(l1, 1e-9);
-    let ft = -r3.w;
+    // Orthographic views look the same way everywhere, as if from very far away
+    let ft = select(-1e5, -r3.w, l3 > 1e-6);
     return rt * st + up * ut + fwd * ft;
 }
 
